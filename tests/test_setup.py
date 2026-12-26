@@ -239,7 +239,7 @@ def test_fish_shell_update_replaces_one_managed_block(tmp_path: Path):
     assert content.startswith("set -gx EDITOR nvim\n")
     assert content.count("# --- vsh configuration start ---") == 1
     assert "bind \\c] 'vsh --voice; commandline -f repaint'" in content
-    assert 'if status is-interactive; and isatty 1; and begin;' in content
+    assert "if status is-interactive; and isatty 1; and begin;" in content
 
 
 def test_shell_update_prepends_managed_block_when_setting_default(tmp_path: Path):
@@ -251,7 +251,7 @@ def test_shell_update_prepends_managed_block_when_setting_default(tmp_path: Path
 
     content = config.read_text()
     assert content.startswith("# --- vsh configuration start ---")
-    assert 'if status is-interactive; and isatty 1; and begin;' in content
+    assert "if status is-interactive; and isatty 1; and begin;" in content
     assert "set -gx EDITOR nvim\n" in content
 
 
@@ -311,3 +311,107 @@ command = "assistant --stdin"
     assert updated["stt"]["vad_threshold"] == 2345
     assert updated["stt"]["vad_silence_limit"] == 22
     assert updated["llm"]["saved"] == {"type": "cli", "command": "assistant --stdin"}
+
+
+def test_render_keybind_config_handles_comments_multiline_arrays_and_quoted_keys(tmp_path: Path):
+    config = tmp_path / "config.toml"
+    config.write_text(
+        "[keybinds] # header comment\n"
+        'toggle_listen = "ctrl+\\\\"\n'
+        "toggle_listen_triggers = [\n"
+        '    "1c",\n'
+        '    "[not-a-section]",\n'
+        "]\n"
+        '"custom.flag" = true\n\n'
+        "[stt] # keep stt comment\n"
+        'provider = "vosk"\n'
+    )
+
+    update_keybind_config(config, {"name": "ctrl+g", "triggers": ["07"]})
+
+    rendered = config.read_text()
+    assert "[stt] # keep stt comment" in rendered
+    assert "[keybinds] # header comment" in rendered
+    data = tomllib.loads(rendered)
+    assert data["keybinds"] == {
+        "toggle_listen": "ctrl+g",
+        "toggle_listen_triggers": ["07"],
+        "custom.flag": True,
+    }
+    assert data["stt"] == {"provider": "vosk"}
+
+
+def test_bash_ctrl_backslash_and_posix_interactive_default(tmp_path: Path):
+    bashrc = tmp_path / ".bashrc"
+    bashrc.write_text("# existing\n")
+    keybind = setup_mod._keybind_data_from_name("ctrl+\\")
+
+    with patch("sys.stdout"):
+        assert update_shell_rc_bind(str(bashrc), keybind, True)
+
+    content = bashrc.read_text()
+    assert 'bind \'"\\C-\\\\":"vsh --voice\\n"\'' in content
+    assert "case $- in *i*) if [ -t 1 ]" in content
+
+
+def test_locked_file_creates_missing_parent_directory(tmp_path: Path):
+    target = tmp_path / "missing" / "fish" / "config.fish"
+    with _locked_file(target) as resolved:
+        assert resolved.parent.is_dir()
+
+
+def test_capture_keybind_handles_csiu_and_rejects_reserved_ctrl_keys():
+    reads = iter([b"\x03", b"\x1b[100;5u", b"\x1a", b"\x1b[103;5u"])
+
+    with (
+        patch("sys.stdin.fileno", return_value=0),
+        patch("termios.tcgetattr", return_value=[]),
+        patch("termios.tcsetattr"),
+        patch("tty.setraw"),
+        patch("os.read", side_effect=lambda _fd, _n: next(reads)),
+        patch("sys.stdout"),
+    ):
+        kb = setup_mod.capture_keybind()
+
+    assert kb is not None
+    assert kb["name"] == "ctrl+g"
+    assert kb["bash"] == "\\C-g"
+
+
+def test_sectional_setup_clears_stale_stt_keys_and_preserves_llm_format(tmp_path: Path):
+    config_dir = tmp_path / "vsh"
+    config_dir.mkdir()
+    config = config_dir / "config.toml"
+    config.write_text(
+        """
+[stt]
+provider = "custom_http"
+type = "http"
+endpoint = "https://api.openai.com/v1/audio/transcriptions"
+api_key_env = "OPENAI_API_KEY"
+format = "openai_whisper"
+model = "whisper-1"
+
+[llm]
+provider = "custom_http"
+
+[llm.custom_http]
+type = "http"
+endpoint = "https://api.anthropic.com/v1/messages"
+api_key_env = "ANTHROPIC_API_KEY"
+format = "anthropic"
+model = "claude-sonnet"
+"""
+    )
+    select_mock = MagicMock()
+    select_mock.execute.return_value = "gcp"
+
+    with (
+        patch.dict(os.environ, {"XDG_CONFIG_HOME": str(tmp_path)}),
+        patch("InquirerPy.inquirer.select", return_value=select_mock),
+    ):
+        interactive_setup(section="stt")
+
+    updated = tomllib.loads(config.read_text())
+    assert updated["stt"] == {"provider": "gcp"}
+    assert updated["llm"]["custom_http"]["format"] == "anthropic"

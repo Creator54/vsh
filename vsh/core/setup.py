@@ -11,15 +11,16 @@ import tomllib
 from collections.abc import Callable
 from pathlib import Path
 
-import pyaudio
-
 from vsh.core.config import _get_config_path
 
 
 def get_audio_devices():
+    import pyaudio
+
     from vsh.core.audio import no_stderr
 
     with no_stderr():
+        p = None
         try:
             p = pyaudio.PyAudio()
             devices = []
@@ -27,10 +28,63 @@ def get_audio_devices():
                 info = p.get_device_info_by_index(i)
                 if info.get("maxInputChannels", 0) > 0:
                     devices.append((i, info["name"]))
-            p.terminate()
             return devices
         except Exception:
             return []
+        finally:
+            if p is not None:
+                try:
+                    p.terminate()
+                except Exception:
+                    pass
+
+
+def _keybind_data_from_name(name: str, triggers: list[str] | None = None) -> dict:
+    normalized = name.lower().strip()
+    if normalized in ("ctrl+\\", "ctrl+\\\\"):
+        return {
+            "name": "ctrl+\\",
+            "triggers": triggers
+            or [
+                b"\x1c".hex(),
+                b"\x1b[92;5u".hex(),
+                b"\x1b[92;133u".hex(),
+                b"\x1b[28;5u".hex(),
+                b"\x1b[28;133u".hex(),
+            ],
+            "bash": "\\C-\\\\",
+            "zsh": "^\\\\",
+            "fish": "\\c\\\\",
+        }
+    if normalized == "ctrl+]":
+        return {
+            "name": "ctrl+]",
+            "triggers": triggers or [b"\x1d".hex(), b"\x1b[93;5u".hex(), b"\x1b[93;133u".hex()],
+            "bash": "\\C-]",
+            "zsh": "^]",
+            "fish": "\\c]",
+        }
+    if normalized == "ctrl+space":
+        return {
+            "name": "ctrl+space",
+            "triggers": triggers or [b"\x00".hex(), b"\x1b[32;5u".hex(), b"\x1b[32;133u".hex()],
+            "bash": "\\C-@",
+            "zsh": "^@",
+            "fish": "\\c@",
+        }
+    match = re.fullmatch(r"ctrl\+([a-z])", normalized)
+    if match:
+        char = match.group(1)
+        code = ord(char) - ord("a") + 1
+        return {
+            "name": f"ctrl+{char}",
+            "triggers": triggers
+            or [bytes([code]).hex(), f"\x1b[{ord(char)};5u".encode().hex(), f"\x1b[{ord(char)};133u".encode().hex()],
+            "bash": f"\\C-{char}",
+            "zsh": f"^{char.upper()}",
+            "fish": f"\\c{char}",
+        }
+    return {"name": name, "triggers": triggers or [], "bash": None, "zsh": None, "fish": None}
 
 
 def capture_keybind():
@@ -45,55 +99,60 @@ def capture_keybind():
     old_settings = termios.tcgetattr(fd)
     try:
         tty.setraw(fd)
-        ch = os.read(fd, 32)
+        while True:
+            ch = os.read(fd, 32)
+            if not ch or ch in (b"\r", b"\n", b"\x1b"):
+                return None
+
+            csi_u = re.fullmatch(rb"\x1b\[(\d+);(\d+)u", ch)
+            if csi_u:
+                codepoint = int(csi_u.group(1))
+                modifier = int(csi_u.group(2))
+                if ((modifier - 1) & ~(64 | 128)) == 4:
+                    if codepoint in (28, 92):
+                        return _keybind_data_from_name("ctrl+\\")
+                    if codepoint == 93:
+                        return _keybind_data_from_name("ctrl+]")
+                    if codepoint == 32:
+                        return _keybind_data_from_name("ctrl+space")
+                    if 97 <= codepoint <= 122:
+                        name = f"ctrl+{chr(codepoint)}"
+                        if name in ("ctrl+c", "ctrl+d", "ctrl+z"):
+                            sys.stdout.write(
+                                f"\r\nCannot bind reserved key {name}; press another key or Enter/Esc to cancel.\r\n"
+                            )
+                            sys.stdout.flush()
+                            continue
+                        return _keybind_data_from_name(name)
+
+            if ch == b"\x1c":
+                return _keybind_data_from_name("ctrl+\\")
+
+            if ch == b"\x1d":
+                return _keybind_data_from_name("ctrl+]")
+
+            if ch == b"\x00":
+                return _keybind_data_from_name("ctrl+space")
+
+            if len(ch) == 1 and 1 <= ch[0] <= 26 and ch[0] not in (9, 10, 13, 27):
+                char = chr(ch[0] + ord("a") - 1)
+                name = f"ctrl+{char}"
+                if name in ("ctrl+c", "ctrl+d", "ctrl+z"):
+                    sys.stdout.write(
+                        f"\r\nCannot bind reserved key {name}; press another key or Enter/Esc to cancel.\r\n"
+                    )
+                    sys.stdout.flush()
+                    continue
+                return _keybind_data_from_name(name)
+
+            if len(ch) == 1 and 32 <= ch[0] <= 126:
+                char = chr(ch[0])
+                return _keybind_data_from_name(f"custom ('{char}')", [ch.hex()])
+
+            hex_repr = ch.hex()
+            return _keybind_data_from_name(f"custom ({hex_repr})", [hex_repr])
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
-
-    if ch in (b"\r", b"\n", b"\x1b"):
-        return None
-
-    if ch == b"\x1c" or ch == b"\x1b[92;5u":
-        return {
-            "name": "ctrl+\\",
-            "triggers": [
-                b"\x1c".hex(),
-                b"\x1b[92;5u".hex(),
-                b"\x1b[92;133u".hex(),
-                b"\x1b[28;5u".hex(),
-                b"\x1b[28;133u".hex(),
-            ],
-            "bash": "\\C-\\",
-            "zsh": "^\\\\",
-            "fish": "\\c\\\\",
-        }
-
-    if ch == b"\x1d":
-        triggers = [b"\x1d".hex(), b"\x1b[93;5u".hex(), b"\x1b[93;133u".hex()]
-        return {"name": "ctrl+]", "triggers": triggers, "bash": "\\C-]", "zsh": "^]", "fish": "\\c]"}
-
-    if ch == b"\x00":
-        triggers = [b"\x00".hex(), b"\x1b[32;5u".hex(), b"\x1b[32;133u".hex()]
-        return {"name": "ctrl+space", "triggers": triggers, "bash": "\\C-@", "zsh": "^@", "fish": "\\c@"}
-
-    if len(ch) == 1 and 1 <= ch[0] <= 26 and ch[0] not in (9, 10, 13, 27):
-        char = chr(ch[0] + ord("a") - 1)
-        name = f"ctrl+{char}"
-        triggers = [ch.hex(), f"\x1b[{ord(char)};5u".encode().hex(), f"\x1b[{ord(char)};133u".encode().hex()]
-        return {
-            "name": name,
-            "triggers": triggers,
-            "bash": f"\\C-{char}",
-            "zsh": f"^{char.upper()}",
-            "fish": f"\\c{char}",
-        }
-
-    if len(ch) == 1 and 32 <= ch[0] <= 126:
-        char = chr(ch[0])
-        hex_repr = ch.hex()
-        return {"name": f"custom ('{char}')", "triggers": [hex_repr], "bash": None, "zsh": None, "fish": None}
-
-    hex_repr = ch.hex()
-    return {"name": f"custom ({hex_repr})", "triggers": [hex_repr], "bash": None, "zsh": None, "fish": None}
 
 
 def get_default_rc(shell_path: str) -> str:
@@ -112,6 +171,7 @@ def get_default_rc(shell_path: str) -> str:
 @contextlib.contextmanager
 def _locked_file(path: Path):
     target = path.resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
     lock_path = target.with_name(f"{target.name}.vsh.lock")
     with lock_path.open("a+") as lock:
         os.chmod(lock_path, 0o600)
@@ -232,7 +292,9 @@ def _render_shell_rc_bind(target: Path, rc_file: str, keybind_data: dict | None,
                 "end\n"
             )
         else:
-            append_cmd += 'if [ -t 1 ] && [ "${VSH_ACTIVE_TTY:-}" != "$(tty)" ]; then\n    exec vsh\nfi\n'
+            append_cmd += (
+                'case $- in *i*) if [ -t 1 ] && [ "${VSH_ACTIVE_TTY:-}" != "$(tty)" ]; then\n    exec vsh\nfi ;; esac\n'
+            )
 
     if not append_cmd:
         return None
@@ -335,6 +397,93 @@ def _dump_toml(data: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _update_toml_scan_state(line: str, triple_quote: str | None, bracket_depth: int) -> tuple[str | None, int]:
+    i = 0
+    n = len(line)
+    in_single = False
+    in_double = False
+    while i < n:
+        ch = line[i]
+        if triple_quote is not None:
+            if line.startswith(triple_quote, i):
+                i += 3
+                triple_quote = None
+                continue
+            if triple_quote == '"""' and ch == "\\":
+                i += 2
+                continue
+            i += 1
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "#":
+            break
+        if line.startswith('"""', i):
+            triple_quote = '"""'
+            i += 3
+            continue
+        if line.startswith("'''", i):
+            triple_quote = "'''"
+            i += 3
+            continue
+        if ch == '"':
+            in_double = True
+        elif ch == "'":
+            in_single = True
+        elif ch == "[":
+            bracket_depth += 1
+        elif ch == "]" and bracket_depth > 0:
+            bracket_depth -= 1
+        i += 1
+    return triple_quote, bracket_depth
+
+
+def _toml_header_name(line: str) -> str | None:
+    in_single = False
+    in_double = False
+    i = 0
+    code_chars = []
+    while i < len(line):
+        ch = line[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            code_chars.append(ch)
+        elif in_double:
+            if ch == "\\":
+                code_chars.append(line[i : i + 2])
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            code_chars.append(ch)
+        elif ch == "#":
+            break
+        else:
+            if ch == '"':
+                in_double = True
+            elif ch == "'":
+                in_single = True
+            code_chars.append(ch)
+        i += 1
+    code = "".join(code_chars).strip()
+    if code.startswith("[[") and code.endswith("]]"):
+        return code
+    match = re.fullmatch(r"\[([^\[\]]+)\]", code)
+    return match.group(1).strip() if match else None
+
+
 def _render_keybind_config(target: Path, keybind_data: dict) -> str:
     with target.open("rb") as stream:
         data = tomllib.load(stream)
@@ -342,36 +491,41 @@ def _render_keybind_config(target: Path, keybind_data: dict) -> str:
     keybinds = dict(data.get("keybinds", {}))
     keybinds["toggle_listen"] = keybind_data["name"]
     keybinds["toggle_listen_triggers"] = keybind_data["triggers"]
+    keybind_lines = [
+        f"{_toml_key(str(key))} = {_toml_value(value)}"
+        for key, value in keybinds.items()
+        if not isinstance(value, dict) and value is not None
+    ]
 
     lines = target.read_text().splitlines()
     output = []
-    index = 0
     in_keybinds = False
     replaced = False
-    while index < len(lines):
-        line = lines[index]
-        stripped = line.strip()
-        if stripped == "[keybinds]":
-            output.append("[keybinds]")
-            output.extend(f"{key} = {_toml_value(value)}" for key, value in keybinds.items())
-            replaced = True
-            in_keybinds = True
-            index += 1
-            continue
+    triple_quote: str | None = None
+    bracket_depth = 0
+    for line in lines:
+        header = _toml_header_name(line) if triple_quote is None and bracket_depth == 0 else None
         if in_keybinds:
-            if stripped.startswith("[") and stripped.endswith("]"):
+            if header is not None:
                 in_keybinds = False
                 output.append(line)
-            index += 1
+            triple_quote, bracket_depth = _update_toml_scan_state(line, triple_quote, bracket_depth)
+            continue
+        if header == "keybinds":
+            output.append(line)
+            output.extend(keybind_lines)
+            replaced = True
+            in_keybinds = True
+            triple_quote, bracket_depth = _update_toml_scan_state(line, triple_quote, bracket_depth)
             continue
         output.append(line)
-        index += 1
+        triple_quote, bracket_depth = _update_toml_scan_state(line, triple_quote, bracket_depth)
 
     if not replaced:
         if output and output[-1].strip():
             output.append("")
         output.append("[keybinds]")
-        output.extend(f"{key} = {_toml_value(value)}" for key, value in keybinds.items())
+        output.extend(keybind_lines)
 
     return "\n".join(output) + "\n"
 
@@ -445,6 +599,7 @@ def _interactive_setup(section: str | None, cfg_path: Path) -> None:
     model = get_val("llm", "model", default="")
     endpoint = get_val("llm", "endpoint", default="")
     api_key_env = get_val("llm", "api_key_env", default="")
+    llm_format = get_val("llm", "custom_http", "format", default="openai")
     cli_cmd = get_val("llm", "command", default="")
 
     if section in (None, "llm", "thinker"):
@@ -470,12 +625,21 @@ def _interactive_setup(section: str | None, cfg_path: Path) -> None:
                 message="API Key Env Var:",
                 default=get_val("llm", "custom_http", "api_key_env", default="OPENAI_API_KEY"),
             ).execute()
+            llm_format = inquirer.select(
+                message="API Format:",
+                choices=[
+                    Choice("openai", "OpenAI"),
+                    Choice("anthropic", "Anthropic"),
+                    Choice("gemini", "Gemini"),
+                ],
+                default=get_val("llm", "custom_http", "format", default="openai"),
+            ).execute()
             model = inquirer.text(
                 message="Model name:", default=get_val("llm", "custom_http", "model", default="gpt-4o-mini")
             ).execute()
         elif thinker == "custom_cli":
             cli_cmd = inquirer.text(
-                message="CLI Command:", default=get_val("llm", "custom_cli", "command", default='codex exec "{}"')
+                message="CLI Command:", default=get_val("llm", "custom_cli", "command", default="codex exec {}")
             ).execute()
 
         output_mode = "speak_and_command"
@@ -495,12 +659,14 @@ def _interactive_setup(section: str | None, cfg_path: Path) -> None:
         if thinker == "custom_http":
             endpoint = get_val("llm", "custom_http", "endpoint", default="")
             api_key_env = get_val("llm", "custom_http", "api_key_env", default="")
+            llm_format = get_val("llm", "custom_http", "format", default="openai")
             model = get_val("llm", "custom_http", "model", default="")
         elif thinker == "custom_cli":
             cli_cmd = get_val("llm", "custom_cli", "command", default="")
 
-    vosk_model_name = get_val("stt", "model", default="")
-    vosk_model_url = get_val("stt", "url", default="")
+    prev_stt = get_val("stt", "provider", default="vosk")
+    vosk_model_name = get_val("stt", "model", default="") if prev_stt == "vosk" else ""
+    vosk_model_url = get_val("stt", "url", default="") if prev_stt == "vosk" else ""
     stt_http = {
         "endpoint": get_val("stt", "endpoint", default=""),
         "api_key_env": get_val("stt", "api_key_env", default=""),
@@ -509,7 +675,7 @@ def _interactive_setup(section: str | None, cfg_path: Path) -> None:
     }
 
     if section in (None, "stt", "voice"):
-        default_stt = get_val("stt", "provider", default="vosk")
+        default_stt = prev_stt
         if default_stt == "custom_http" and "groq.com" in get_val("stt", "endpoint", default=""):
             default_stt = "groq"
 
@@ -547,42 +713,45 @@ def _interactive_setup(section: str | None, cfg_path: Path) -> None:
                     vosk_model_url = selected_m["url"]
             except Exception as e:
                 sys.stderr.write(f"\nFailed to fetch official Vosk model list: {e}\n")
-                vosk_model_name = inquirer.text(
-                    message="Vosk Model Name:", default=get_val("stt", "model", default="")
-                ).execute()
-                vosk_model_url = inquirer.text(
-                    message="Vosk Model Download URL:", default=get_val("stt", "url", default="")
-                ).execute()
+                vosk_model_name = inquirer.text(message="Vosk Model Name:", default=vosk_model_name).execute()
+                vosk_model_url = inquirer.text(message="Vosk Model Download URL:", default=vosk_model_url).execute()
         elif stt_provider == "sarvam":
+            default_sarvam_key = get_val("stt", "api_key_env", default="") if prev_stt == "sarvam" else ""
             stt_http["api_key_env"] = inquirer.text(
-                message="Sarvam API Key Env Var:", default=get_val("stt", "api_key_env", default="SARVAM_API_KEY")
+                message="Sarvam API Key Env Var:", default=default_sarvam_key or "SARVAM_API_KEY"
             ).execute()
         elif stt_provider == "groq":
             stt_http["endpoint"] = "https://api.groq.com/openai/v1/audio/transcriptions"
+            default_groq_key = get_val("stt", "api_key_env", default="") if default_stt == "groq" else ""
             stt_http["api_key_env"] = inquirer.text(
-                message="Groq API Key Env Var:", default=get_val("stt", "api_key_env", default="GROQ_API_KEY")
+                message="Groq API Key Env Var:", default=default_groq_key or "GROQ_API_KEY"
             ).execute()
             stt_http["format"] = "openai_whisper"
             stt_http["model"] = "whisper-large-v3"
         elif stt_provider == "custom_http":
+            use_prev = prev_stt == "custom_http" and default_stt != "groq"
             stt_http["endpoint"] = inquirer.text(
                 message="STT API Endpoint:",
-                default=get_val("stt", "endpoint", default="https://api.openai.com/v1/audio/transcriptions"),
+                default=(get_val("stt", "endpoint", default="") if use_prev else "")
+                or "https://api.openai.com/v1/audio/transcriptions",
             ).execute()
             stt_http["api_key_env"] = inquirer.text(
-                message="STT API Key Env Var:", default=get_val("stt", "api_key_env", default="OPENAI_API_KEY")
+                message="STT API Key Env Var:",
+                default=(get_val("stt", "api_key_env", default="") if use_prev else "") or "OPENAI_API_KEY",
             ).execute()
             stt_http["format"] = inquirer.select(
                 message="STT API Format:",
                 choices=[Choice("openai_whisper", "OpenAI Whisper"), Choice("gemini", "Gemini Base64")],
-                default=get_val("stt", "format", default="openai_whisper"),
+                default=(get_val("stt", "format", default="") if use_prev else "") or "openai_whisper",
             ).execute()
             stt_http["model"] = inquirer.text(
-                message="STT Model name:", default=get_val("stt", "model", default="whisper-1")
+                message="STT Model name:",
+                default=(get_val("stt", "model", default="") if use_prev else "") or "whisper-1",
             ).execute()
     else:
-        stt_provider = get_val("stt", "provider", default="vosk")
+        stt_provider = prev_stt
 
+    prev_tts = get_val("tts", "provider", default="supertonic")
     tts_http = {
         "endpoint": get_val("tts", "endpoint", default=""),
         "api_key_env": get_val("tts", "api_key_env", default=""),
@@ -600,42 +769,50 @@ def _interactive_setup(section: str | None, cfg_path: Path) -> None:
                 Choice("custom_http", "Custom provider (OpenAI, ElevenLabs, etc.)"),
                 Choice("none", "None (disable voice output)"),
             ],
-            default=get_val("tts", "provider", default="supertonic"),
+            default=prev_tts,
         ).execute()
 
         if tts_provider == "sarvam":
+            default_sarvam_tts_key = get_val("tts", "api_key_env", default="") if prev_tts == "sarvam" else ""
+            default_sarvam_voice = get_val("tts", "model", default="") if prev_tts == "sarvam" else ""
             tts_http["api_key_env"] = inquirer.text(
-                message="Sarvam API Key Env Var:", default=get_val("tts", "api_key_env", default="SARVAM_API_KEY")
+                message="Sarvam API Key Env Var:", default=default_sarvam_tts_key or "SARVAM_API_KEY"
             ).execute()
             tts_http["model"] = inquirer.select(
                 message="Sarvam Voice:",
                 choices=[Choice("priya", "Priya"), Choice("aditya", "Aditya")],
-                default=get_val("tts", "model", default="priya"),
+                default=default_sarvam_voice if default_sarvam_voice in ("priya", "aditya") else "priya",
             ).execute()
         elif tts_provider == "custom_http":
+            use_prev_tts = prev_tts == "custom_http"
             tts_http["endpoint"] = inquirer.text(
                 message="TTS API Endpoint:",
-                default=get_val("tts", "endpoint", default="https://api.openai.com/v1/audio/speech"),
+                default=(get_val("tts", "endpoint", default="") if use_prev_tts else "")
+                or "https://api.openai.com/v1/audio/speech",
             ).execute()
             tts_http["api_key_env"] = inquirer.text(
-                message="TTS API Key Env Var:", default=get_val("tts", "api_key_env", default="OPENAI_API_KEY")
+                message="TTS API Key Env Var:",
+                default=(get_val("tts", "api_key_env", default="") if use_prev_tts else "") or "OPENAI_API_KEY",
             ).execute()
+            default_tts_fmt = get_val("tts", "format", default="") if use_prev_tts else ""
             tts_http["format"] = inquirer.select(
                 message="TTS API Format:",
                 choices=[Choice("openai_tts", "OpenAI TTS"), Choice("elevenlabs", "ElevenLabs")],
-                default=get_val("tts", "format", default="openai_tts"),
+                default=default_tts_fmt if default_tts_fmt in ("openai_tts", "elevenlabs") else "openai_tts",
             ).execute()
             tts_http["model"] = inquirer.text(
-                message="TTS Model name:", default=get_val("tts", "model", default="tts-1")
+                message="TTS Model name:",
+                default=(get_val("tts", "model", default="") if use_prev_tts else "") or "tts-1",
             ).execute()
         elif tts_provider == "polly":
+            default_polly_voice = get_val("tts", "model", default="") if prev_tts == "polly" else ""
             tts_http["model"] = inquirer.select(
                 message="AWS Polly Voice:",
                 choices=[Choice("Matthew", "Matthew"), Choice("Joanna", "Joanna")],
-                default=get_val("tts", "model", default="Matthew"),
+                default=default_polly_voice if default_polly_voice in ("Matthew", "Joanna") else "Matthew",
             ).execute()
     else:
-        tts_provider = get_val("tts", "provider", default="supertonic")
+        tts_provider = prev_tts
 
     if section in (None, "device"):
         devices = get_audio_devices()
@@ -646,13 +823,12 @@ def _interactive_setup(section: str | None, cfg_path: Path) -> None:
     else:
         device_index = get_val("stt", "device_index", default=None)
 
-    keybind_data = {
-        "name": get_val("keybinds", "toggle_listen", default="ctrl+\\"),
-        "triggers": get_val("keybinds", "toggle_listen_triggers", default=[b"\x1c".hex(), b"\x1b[92;5u".hex()]),
-        "bash": "\\C-\\",
-        "zsh": "^\\\\",
-        "fish": "\\c\\\\",
-    }
+    existing_keybind_name = get_val("keybinds", "toggle_listen", default="ctrl+\\")
+    existing_triggers = get_val("keybinds", "toggle_listen_triggers", default=None)
+    keybind_data = _keybind_data_from_name(
+        existing_keybind_name,
+        existing_triggers if isinstance(existing_triggers, list) else None,
+    )
 
     add_shortcut = False
     set_default = False
@@ -705,6 +881,8 @@ def _interactive_setup(section: str | None, cfg_path: Path) -> None:
 
         if section in (None, "stt", "voice"):
             stt = table("stt")
+            for stale_key in ("type", "endpoint", "api_key_env", "format", "model", "url"):
+                stt.pop(stale_key, None)
             stt["provider"] = "custom_http" if stt_provider == "groq" else stt_provider
             if stt_provider in ("custom_http", "groq"):
                 stt.update({"type": "http", **stt_http})
@@ -722,6 +900,8 @@ def _interactive_setup(section: str | None, cfg_path: Path) -> None:
 
         if section in (None, "tts", "voice"):
             tts = table("tts")
+            for stale_key in ("type", "endpoint", "api_key_env", "format", "model"):
+                tts.pop(stale_key, None)
             tts["provider"] = tts_provider
             if tts_provider == "custom_http":
                 tts.update({"type": "http", **tts_http})
@@ -746,7 +926,7 @@ def _interactive_setup(section: str | None, cfg_path: Path) -> None:
                         "type": "http",
                         "endpoint": endpoint,
                         "api_key_env": api_key_env,
-                        "format": "openai",
+                        "format": llm_format,
                         "model": model,
                     }
                 )

@@ -71,7 +71,7 @@ def interactive_setup(section: str | None = None, *, skip_if_configured: bool = 
     run_setup(section, skip_if_configured=skip_if_configured)
 
 
-def load_config() -> VshConfig:
+def load_config(*, allow_setup: bool = True) -> VshConfig:
     """Load the config file, then apply environment overrides."""
     config_path = _get_config_path()
     cfg = VshConfig()
@@ -83,11 +83,12 @@ def load_config() -> VshConfig:
 
             for key, value in data.items():
                 if key == "llm":
-                    for sub_key, sub_value in value.items():
-                        if isinstance(sub_value, dict):
-                            cfg.custom_thinkers[sub_key] = dict(sub_value)
-                        elif hasattr(cfg.llm, sub_key):
-                            setattr(cfg.llm, sub_key, sub_value)
+                    if isinstance(value, dict):
+                        for sub_key, sub_value in value.items():
+                            if isinstance(sub_value, dict):
+                                cfg.custom_thinkers[sub_key] = dict(sub_value)
+                            elif hasattr(cfg.llm, sub_key):
+                                setattr(cfg.llm, sub_key, sub_value)
                 elif hasattr(cfg, key):
                     sub_dict = value
                     target = getattr(cfg, key)
@@ -99,7 +100,7 @@ def load_config() -> VshConfig:
             logger.error(f"Failed to load {config_path}: {error}")
 
     for profile in cfg.custom_thinkers.values():
-        if "api_key_env" in profile:
+        if profile.get("api_key_env") and not profile.get("api_key"):
             profile["api_key"] = os.environ.get(profile["api_key_env"], "")
 
     for provider in (cfg.stt, cfg.tts, cfg.llm):
@@ -136,8 +137,9 @@ def load_config() -> VshConfig:
     if "VSH_RESPONSE_BRIDGE" in os.environ:
         cfg.shell.response_bridge = os.environ["VSH_RESPONSE_BRIDGE"]
 
-    if not config_path.exists() and sys.stdin.isatty():
+    if allow_setup and not config_path.exists() and sys.stdin.isatty():
         interactive_setup(skip_if_configured=True)
-        return load_config()
+        if config_path.exists():
+            return load_config(allow_setup=False)
 
     return cfg

@@ -92,3 +92,50 @@ def test_load_config_skips_interactive_setup_without_tty(tmp_path: Path):
 def test_empty_xdg_config_home_uses_home_default(tmp_path: Path):
     with patch.dict(os.environ, {"XDG_CONFIG_HOME": ""}), patch("pathlib.Path.home", return_value=tmp_path):
         assert _get_config_path() == tmp_path / ".config/vsh/config.toml"
+
+
+def test_load_config_guards_non_dict_llm_and_preserves_explicit_api_key(tmp_path: Path):
+    config_dir = tmp_path / "vsh"
+    config_dir.mkdir()
+    (config_dir / "config.toml").write_text(
+        """
+llm = "invalid-scalar"
+
+[stt]
+provider = "sarvam"
+"""
+    )
+    with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(tmp_path)}, clear=True):
+        config = load_config()
+    assert config.stt.provider == "sarvam"
+
+    (config_dir / "config.toml").write_text(
+        """
+[llm]
+provider = "custom"
+
+[llm.custom]
+type = "http"
+endpoint = "https://example.test"
+api_key = "explicit-secret"
+api_key_env = ""
+"""
+    )
+    with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(tmp_path)}, clear=True):
+        config = load_config()
+    assert config.custom_thinkers["custom"]["api_key"] == "explicit-secret"
+
+
+def test_load_config_skips_setup_when_disallowed_and_avoids_recursion(tmp_path: Path):
+    with (
+        patch.dict(os.environ, {"XDG_CONFIG_HOME": str(tmp_path)}, clear=True),
+        patch("vsh.core.config.sys.stdin.isatty", return_value=True),
+        patch("vsh.core.config.interactive_setup") as interactive_setup,
+    ):
+        config = load_config(allow_setup=False)
+        interactive_setup.assert_not_called()
+        assert config.stt.provider == "vosk"
+
+        config = load_config(allow_setup=True)
+        interactive_setup.assert_called_once_with(skip_if_configured=True)
+        assert config.stt.provider == "vosk"
