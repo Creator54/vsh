@@ -11,6 +11,7 @@ import struct
 import sys
 import termios
 import threading
+import time
 import tty
 from dataclasses import dataclass
 
@@ -44,6 +45,20 @@ def _strip_unicode(text: str) -> str:
 
 def _clean_output(raw: bytes) -> str:
     return _strip_unicode(_strip_ansi(raw).decode("utf-8", "replace"))
+
+
+def _write_fd(fd: int, data: bytes) -> None:
+    offset = 0
+    while offset < len(data):
+        try:
+            written = os.write(fd, data if offset == 0 else data[offset:])
+        except InterruptedError:
+            continue
+        if not isinstance(written, int):
+            return
+        if written <= 0:
+            raise OSError("short write to PTY")
+        offset += written
 
 
 @dataclass(frozen=True)
@@ -99,6 +114,7 @@ class PtyShell:
         voice_handler=None,
         serve: bool = False,
         instance_id: str | None = None,
+        wrap: bool = False,
     ):
         self.config = config
         self.thinker = thinker
@@ -107,6 +123,7 @@ class PtyShell:
         self.voice_handler = voice_handler
         self.serve = serve
         self.instance_id = instance_id
+        self.wrap = wrap
         self.http_server = None
 
         if self.config.shell.response_bridge:
@@ -138,17 +155,17 @@ class PtyShell:
 
         import shutil
 
-        self.inner_shell = (
-            config.shell.inner_shell
-            or os.environ.get("SHELL")
-            or shutil.which("bash")
-            or shutil.which("sh")
-            or "/bin/sh"
-        )
+        shell_env = os.environ.get("SHELL", "")
+        if os.path.basename(shell_env) == "vsh":
+            shell_env = ""
+        configured_shell = config.shell.inner_shell
+        if os.path.basename(configured_shell) == "vsh":
+            configured_shell = ""
+        self.inner_shell = configured_shell or shell_env or shutil.which("bash") or shutil.which("sh") or "/bin/sh"
         self.inner_shell_args = config.shell.inner_shell_args or [self.inner_shell]
 
         self.master_fd = None
-        self.stt_queue: queue.Queue[str | None] = queue.Queue()
+        self.stt_queue: queue.Queue[str | tuple[int, str] | None] = queue.Queue()
         self._terminal_lock = threading.RLock()
         self._mic_monitor_lock = threading.Lock()
         self.mic_monitor = None
@@ -164,6 +181,7 @@ class PtyShell:
             capture_started_callback=self._start_mic_monitor,
             capture_stopped_callback=self._stop_mic_monitor,
             error_callback=lambda error: self._publish_reply(f"vsh: STT unavailable: {error}", ""),
+            include_generation=True,
         )
         self.pipeline_thread = None
         self.background_thread = None
@@ -188,14 +206,28 @@ class PtyShell:
         self._history_lock = threading.Lock()
         self.output_history: collections.deque[bytes] = collections.deque(maxlen=2000)
 
+    def _is_generation_active(self, expected_generation: int | None) -> bool:
+        if self._exiting:
+            return False
+        if expected_generation is None:
+            return True
+        if not self.voice_thread.is_listening:
+            return False
+        current = getattr(self.voice_thread, "listen_generation", None)
+        return current is None or current == expected_generation
+
     def _pipeline_worker(self):
         """Process voice input without blocking the shell."""
         while True:
-            transcript = self.stt_queue.get()
-            if transcript is None:
+            item = self.stt_queue.get()
+            if item is None:
                 break
             try:
-                if self._exiting:
+                if isinstance(item, tuple):
+                    item_generation, transcript = item
+                else:
+                    item_generation, transcript = None, item
+                if not self._is_generation_active(item_generation):
                     continue
                 expected_revision = self._voice_input_revision
                 if self.verbose:
@@ -203,19 +235,25 @@ class PtyShell:
 
                 processor = self.voice_handler or self.thinker
                 if processor:
-                    self._set_cursor_state(VoiceState.THINKING)
+                    self._set_cursor_state(VoiceState.THINKING, expected_generation=item_generation)
                     try:
                         prompt = transcript
                         if not self.voice_handler:
                             mode = getattr(self.config.llm, "output_mode", "speak_and_command")
                             prompt = _voice_prompt(transcript, mode)
-                        self._dispatch_response(processor.ask(prompt), expected_revision)
+                        raw = processor.ask(prompt)
+                        if item_generation is None:
+                            self._dispatch_response(raw, expected_revision)
+                        else:
+                            self._dispatch_response(raw, expected_revision, expected_generation=item_generation)
                     except Exception as e:
-                        self._publish_reply(f"vsh: {e}", "", expected_revision)
-                        self._set_cursor_state(self._resting_voice_state())
+                        if self._is_generation_active(item_generation):
+                            self._publish_reply(f"vsh: {e}", "", expected_revision, expected_generation=item_generation)
+                            self._set_cursor_state(self._resting_voice_state(), expected_generation=item_generation)
                 else:
-                    self._inject_command(transcript, expected_revision)
-                    self._set_cursor_state(self._resting_voice_state())
+                    if self._is_generation_active(item_generation):
+                        self._inject_command(transcript, expected_revision, expected_generation=item_generation)
+                        self._set_cursor_state(self._resting_voice_state(), expected_generation=item_generation)
             finally:
                 self.stt_queue.task_done()
 
@@ -248,26 +286,42 @@ class PtyShell:
             logger.error(f"TTS Error: {e}")
             return False
 
-    def _dispatch_response(self, raw: str, expected_revision: int | None = None):
+    def _dispatch_response(
+        self,
+        raw: str,
+        expected_revision: int | None = None,
+        expected_generation: int | None = None,
+    ):
         """Speak or print the reply, then run its command."""
-        if self._exiting:
+        if not self._is_generation_active(expected_generation):
             return
         reply = parse_voice_reply(raw)
         visible_speech = reply.speech
         if reply.speech and (self.tts_provider is not None or self.config.tts.provider not in ("", "none")):
-            self._set_cursor_state(VoiceState.SPEAKING)
+            if not self._is_generation_active(expected_generation):
+                return
+            self._set_cursor_state(VoiceState.SPEAKING, expected_generation=expected_generation)
             spoke = self._speak(reply.speech)
             self.voice_thread.suppress_input(0.3)
             if spoke:
                 visible_speech = ""
+        if not self._is_generation_active(expected_generation):
+            return
         if reply.command:
-            self._set_cursor_state(VoiceState.TYPING)
+            self._set_cursor_state(VoiceState.TYPING, expected_generation=expected_generation)
         if visible_speech or reply.command:
-            if expected_revision is None:
+            if expected_revision is None and expected_generation is None:
                 self._publish_reply(visible_speech, reply.command)
-            else:
+            elif expected_generation is None:
                 self._publish_reply(visible_speech, reply.command, expected_revision)
-        self._set_cursor_state(self._resting_voice_state())
+            else:
+                self._publish_reply(
+                    visible_speech,
+                    reply.command,
+                    expected_revision,
+                    expected_generation=expected_generation,
+                )
+        self._set_cursor_state(self._resting_voice_state(), expected_generation=expected_generation)
 
     def _setup_terminal(self):
         """Save terminal state and switch to direct input when a terminal exists."""
@@ -330,10 +384,10 @@ class PtyShell:
             return VoiceState.IDLE
         return state
 
-    def _set_cursor_state(self, state: VoiceState | str | None):
+    def _set_cursor_state(self, state: VoiceState | str | None, *, expected_generation: int | None = None):
         """Update pipeline state and its visual indicator."""
         with self._terminal_lock:
-            if self._exiting:
+            if not self._is_generation_active(expected_generation):
                 return
             state = VoiceState(state) if state is not None else None
             if state == VoiceState.TRANSCRIBING:
@@ -370,7 +424,7 @@ class PtyShell:
     def _user_started_typing(self):
         self.voice_thread.suppress_input(0.6)
         with self._terminal_lock:
-            if not self._exiting:
+            if not self._exiting and self._effective_cursor_state() is not None:
                 self.indicator.user_started_typing()
 
     def _track_pty_controls(self, data: bytes):
@@ -407,7 +461,7 @@ class PtyShell:
         self.indicator.track_output(data)
 
     def _shell_exec_args(self) -> list[str]:
-        if self.shell_name != "fish":
+        if self.wrap or self.shell_name != "fish":
             return self.inner_shell_args
         args = list(self.inner_shell_args)
         value_options = {
@@ -470,18 +524,18 @@ class PtyShell:
             return
         monitor.stop()
         monitor.join(timeout=2)
+        stopped_active = False
         with self._mic_monitor_lock:
             if self.mic_monitor is monitor:
                 self.mic_monitor = None
+                stopped_active = True
+        if stopped_active:
+            self._set_system_mic_muted(None)
 
     def _toggle_listening(self):
         if self._exiting:
             return
-        try:
-            enabled = self.voice_thread.toggle_listening()
-        except OSError as error:
-            logger.error(f"Failed to acquire microphone: {error}")
-            return
+        enabled = self.voice_thread.toggle_listening()
         if enabled:
             self.voice_thread.suppress_input(0.6)
         if self.verbose:
@@ -498,30 +552,52 @@ class PtyShell:
                     sys.stdout.buffer.write(b"\a")
                     sys.stdout.buffer.flush()
 
-    def _inject_command(self, cmd: str, expected_revision: int | None = None) -> bool:
+    @staticmethod
+    def _sanitize_unreviewed_command(cmd: str) -> str:
+        cmd = cmd.strip("\r\n")
+        cmd = re.sub(r"[\r\n\t]+", " ", cmd)
+        return "".join(ch for ch in cmd if ord(ch) >= 32 and not (0x7F <= ord(ch) <= 0x9F))
+
+    def _inject_command(
+        self,
+        cmd: str,
+        expected_revision: int | None = None,
+        *,
+        expected_generation: int | None = None,
+    ) -> bool:
         """Send text directly to the shell."""
-        if not cmd or self._exiting:
+        if not cmd or not self._is_generation_active(expected_generation):
             return False
 
-        if getattr(self.config.shell, "auto_submit", False) and not cmd.endswith("\n"):
-            cmd += "\n"
+        if getattr(self.config.shell, "auto_submit", False):
+            if not cmd.endswith("\n"):
+                cmd += "\n"
+        else:
+            cmd = self._sanitize_unreviewed_command(cmd)
+            if not cmd:
+                return False
 
         if self.master_fd is None:
             logger.error("Failed to write to PTY: master_fd is None")
             return False
 
         with self._input_lock:
+            if not self._is_generation_active(expected_generation):
+                return False
             if expected_revision is not None:
-                try:
-                    owns_pty = os.tcgetpgrp(self.master_fd) == self.shell_pid
-                except OSError:
-                    owns_pty = False
-                prompt_safe = (
-                    self._prompt_markers_seen
-                    and owns_pty
-                    and self._prompt_ready
-                    and self._prompt_input_revision == self._input_revision
-                )
+                if self.wrap:
+                    prompt_safe = True
+                else:
+                    try:
+                        owns_pty = os.tcgetpgrp(self.master_fd) == self.shell_pid
+                    except OSError:
+                        owns_pty = False
+                    prompt_safe = (
+                        self._prompt_markers_seen
+                        and owns_pty
+                        and self._prompt_ready
+                        and self._prompt_input_revision == self._input_revision
+                    )
                 if expected_revision != self._input_revision or not prompt_safe:
                     logger.warning("Skipped voice command because terminal input or ownership changed")
                     skipped = True
@@ -531,31 +607,40 @@ class PtyShell:
                 skipped = False
             if not skipped:
                 try:
-                    os.write(self.master_fd, cmd.encode())
+                    _write_fd(self.master_fd, cmd.encode())
                     return True
                 except OSError as e:
                     logger.error(f"Failed to write to PTY: {e}")
                     return False
 
         with self._terminal_lock:
-            if not self._exiting:
+            if self._is_generation_active(expected_generation):
                 sys.stdout.write(f"\r\nvsh: command not injected: {json.dumps(cmd.rstrip(), ensure_ascii=False)}\r\n")
                 sys.stdout.flush()
         return False
 
-    def _publish_reply(self, speech: str, command: str, expected_revision: int | None = None):
+    def _publish_reply(
+        self,
+        speech: str,
+        command: str,
+        expected_revision: int | None = None,
+        *,
+        expected_generation: int | None = None,
+    ):
         """Publish speech and command as one ordered terminal update."""
         with self._terminal_lock:
-            if self._exiting:
+            if not self._is_generation_active(expected_generation):
                 return
             if speech:
                 sys.stdout.write(f"\r\n{speech.rstrip()}\r\n")
                 sys.stdout.flush()
             if command:
-                if expected_revision is None:
+                if expected_revision is None and expected_generation is None:
                     self._inject_command(command)
-                else:
+                elif expected_generation is None:
                     self._inject_command(command, expected_revision)
+                else:
+                    self._inject_command(command, expected_revision, expected_generation=expected_generation)
 
     def _cancel_processors(self):
         for processor in (self.voice_handler, self.thinker):
@@ -574,12 +659,15 @@ class PtyShell:
         pid = self.shell_pid
         if not pid:
             return
+        deadline = time.monotonic() + 0.2
         while True:
             try:
                 waited, _ = os.waitpid(pid, os.WNOHANG)
                 if waited == pid:
                     return
-                break
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.01)
             except InterruptedError:
                 continue
             except (ChildProcessError, OSError):
@@ -607,7 +695,7 @@ class PtyShell:
             return
         try:
             process_group = os.tcgetpgrp(self.master_fd)
-            if process_group == self.shell_pid:
+            if process_group <= 0 or process_group == self.shell_pid:
                 return
             os.killpg(process_group, signal.SIGKILL)
         except OSError:
@@ -632,7 +720,7 @@ class PtyShell:
             try:
                 os.environ["VSH_ACTIVE"] = "1"
                 os.environ["VSH_ACTIVE_TTY"] = os.ttyname(sys.stdin.fileno())
-                os.execv(self.inner_shell, self._shell_exec_args())
+                os.execvp(self.inner_shell, self._shell_exec_args())
             except Exception as e:
                 sys.stderr.write(f"\033[31m✗\033[0m Failed to start {self.inner_shell} · {e}\n")
                 os._exit(1)
@@ -645,9 +733,9 @@ class PtyShell:
                 signal.signal(signal.SIGWINCH, self._handle_sigwinch)
                 self._handle_sigwinch(None, None)
 
+                self._start_http_server()
                 self._setup_terminal()
                 self.indicator.select_mode(self.old_tty_attrs is not None)
-                self._start_http_server()
 
                 def async_bg_init():
                     if self._exiting:
@@ -693,6 +781,11 @@ class PtyShell:
                     self.stt_queue.put_nowait(None)
                 except Exception:
                     pass
+                if self.pipeline_thread is not None:
+                    try:
+                        self.pipeline_thread.join(timeout=3)
+                    except RuntimeError:
+                        pass
                 try:
                     self.voice_thread.stop()
                 except Exception:
@@ -718,12 +811,14 @@ class PtyShell:
 
     def _io_loop(self):
         """Relay keyboard input and shell output."""
+        stdin_fd = sys.stdin.fileno()
+        stdin_open = True
         while True:
             if self._interrupted:
                 logger.info("Interrupted by signal")
                 break
 
-            r_fds = [sys.stdin.fileno(), self.master_fd]
+            r_fds = [stdin_fd, self.master_fd] if stdin_open else [self.master_fd]
 
             try:
                 ready_r, _, _ = select.select(r_fds, [], [], 0.1)
@@ -731,7 +826,12 @@ class PtyShell:
                 continue
 
             if not ready_r:
-                self.indicator.tick(self._effective_cursor_state())
+                try:
+                    with self._terminal_lock:
+                        if not self._exiting:
+                            self.indicator.tick(self._effective_cursor_state())
+                except (BrokenPipeError, OSError):
+                    break
 
             if self._interrupted:
                 logger.info("Interrupted by signal")
@@ -740,15 +840,22 @@ class PtyShell:
             pending = self.indicator.take_pending_input()
             if pending:
                 data = pending
-            elif sys.stdin.fileno() in ready_r:
+            elif stdin_open and stdin_fd in ready_r:
                 try:
-                    data = os.read(sys.stdin.fileno(), 1024)
+                    data = os.read(stdin_fd, 1024)
+                except InterruptedError:
+                    continue
                 except OSError:
-                    break
-                if not data:
-                    logger.info("EOF on stdin (Ctrl+D)")
-                    os.write(self.master_fd, b"\x04")
-                    break
+                    stdin_open = False
+                    data = b""
+                else:
+                    if not data:
+                        logger.info("EOF on stdin (Ctrl+D)")
+                        stdin_open = False
+                        try:
+                            _write_fd(self.master_fd, b"\x04")
+                        except OSError:
+                            break
             else:
                 data = b""
 
@@ -761,7 +868,7 @@ class PtyShell:
                 self._user_started_typing()
                 with self._input_lock:
                     try:
-                        os.write(self.master_fd, data)
+                        _write_fd(self.master_fd, data)
                         self._input_revision += 1
                     except OSError:
                         break
@@ -769,6 +876,8 @@ class PtyShell:
             if self.master_fd in ready_r:
                 try:
                     data = os.read(self.master_fd, 10240)
+                except InterruptedError:
+                    continue
                 except OSError:
                     break
 
@@ -777,9 +886,12 @@ class PtyShell:
 
                 with self._history_lock:
                     self.output_history.append(data)
-                self._track_pty_controls(data)
                 with self._terminal_lock:
                     if self._exiting:
                         break
-                    sys.stdout.buffer.write(data)
-                    sys.stdout.buffer.flush()
+                    try:
+                        self._track_pty_controls(data)
+                        sys.stdout.buffer.write(data)
+                        sys.stdout.buffer.flush()
+                    except (BrokenPipeError, OSError):
+                        break

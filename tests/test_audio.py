@@ -358,3 +358,81 @@ def test_mic_stream_releases_audio_when_fallback_open_fails():
         stream.__enter__()
 
     audio.terminate.assert_called_once_with()
+
+
+def test_detect_phrase_guards_zero_calibration_and_invalid_frame_ms():
+    with pytest.raises(ValueError):
+        detect_phrase([], frame_ms=0)
+
+    frames = [pcm_frame(100) for _ in range(10)]
+    capture = detect_phrase(frames, calibration_ms=0, vad=SequenceVad([False] * len(frames)))
+    assert not capture.accepted
+
+
+def test_detect_phrase_continuous_mode_ignores_idle_timeout():
+    frames = [pcm_frame(100)] * 30 + sine_pcm_frames(5000, 1000, 13) + [pcm_frame(100)] * 15
+    decisions = [False] * 30 + [True] * 13 + [False] * 15
+
+    capture = detect_phrase(frames, idle_timeout_ms=None, vad=SequenceVad(decisions))
+
+    assert capture.accepted
+    assert capture.reason == "silence"
+
+
+def test_synthesize_pcm16_clips_out_of_range_samples():
+    provider = SimpleNamespace(
+        sample_rate=16000,
+        synthesize=lambda _text: np.array([-2.0, 2.0], dtype=np.float32),
+    )
+
+    data, rate = synthesize_pcm16(provider, "loud")
+
+    assert rate == 16000
+    np.testing.assert_array_equal(np.frombuffer(data, dtype=np.int16), [-32768, 32767])
+
+
+def test_save_audio_rejects_symlinks(tmp_path):
+    target = tmp_path / "real.wav"
+    target.write_bytes(b"keep")
+    link = tmp_path / "link.wav"
+    link.symlink_to(target)
+
+    with pytest.raises(OSError, match="symlink"):
+        save_audio(str(link), b"\x00\x00", 16000)
+
+    assert target.read_bytes() == b"keep"
+
+
+def test_play_audio_uses_width_and_closes_stream_if_stop_fails():
+    mock_pa = MagicMock()
+    mock_stream = MagicMock()
+    mock_stream.stop_stream.side_effect = OSError("stop failed")
+    mock_pa.get_format_from_width.return_value = 99
+    mock_pa.open.return_value = mock_stream
+
+    with patch("pyaudio.PyAudio", return_value=mock_pa):
+        with pytest.raises(OSError, match="stop failed"):
+            audio.play_audio(b"\x01\x02", 24000, width=4, device_index=2)
+
+    mock_pa.get_format_from_width.assert_called_once_with(4)
+    assert mock_pa.open.call_args.kwargs["format"] == 99
+    mock_stream.close.assert_called_once_with()
+    mock_pa.terminate.assert_called_once_with()
+
+
+def test_mic_stream_ignores_pre_suspend_chunk_after_resume():
+    stream = MicStream(rate=16000, chunk=320)
+    frames = stream._frames()
+    stream._queue.put_nowait(pcm_frame(100))
+
+    with stream._capture_lock:
+        generation = stream._suspend_generation
+    chunk = stream._queue.get_nowait()
+    stream.suspend()
+    stream.resume()
+    with stream._capture_lock:
+        if not stream._suspended.is_set() and generation == stream._suspend_generation:
+            stream._frame_carry += chunk
+
+    assert stream._frame_carry == b""
+    assert frames is not None

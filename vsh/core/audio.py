@@ -15,7 +15,6 @@ from dataclasses import dataclass  # noqa: E402
 from pathlib import Path  # noqa: E402
 
 import numpy as np  # noqa: E402
-import pyaudio  # noqa: E402
 from loguru import logger  # noqa: E402
 
 _VOICE_BAND_MIN_RATIO = 0.20
@@ -42,7 +41,7 @@ def detect_phrase(
     rate: int = 16000,
     threshold: int = 1000,
     silence_limit: int = 15,
-    idle_timeout_ms: int = 3200,
+    idle_timeout_ms: int | None = 3200,
     max_phrase_ms: int = 30000,
     frame_ms: int = 20,
     pre_roll_ms: int = 200,
@@ -57,12 +56,17 @@ def detect_phrase(
     noise_energies=None,
 ) -> PhraseCapture:
     """Return one detected phrase from raw audio chunks."""
+    if rate <= 0 or frame_ms <= 0:
+        raise ValueError("rate and frame_ms must be positive")
+    frame_bytes = rate * frame_ms // 1000 * 2
+    if frame_bytes <= 0:
+        raise ValueError("frame_bytes must be positive")
+
     if vad is None:
         import webrtcvad
 
         vad = webrtcvad.Vad(3)
 
-    frame_bytes = rate * frame_ms // 1000 * 2
     frame_samples = frame_bytes // 2
     spectral_window = np.hanning(frame_samples)
     frequencies = np.fft.rfftfreq(frame_samples, 1 / rate)
@@ -83,7 +87,7 @@ def detect_phrase(
     trailing_unvoiced = 0
     previous_sample = 0.0
     max_frames = max_phrase_ms // frame_ms
-    idle_limit = idle_timeout_ms // frame_ms
+    idle_limit = idle_timeout_ms // frame_ms if idle_timeout_ms is not None else None
     calibration_frames = calibration_ms // frame_ms
     minimum_threshold = max(100, threshold // 5)
 
@@ -142,7 +146,7 @@ def detect_phrase(
             calibrating = len(noise_energies) < calibration_frames
             if calibrating:
                 noise_energies.append(energy)
-            noise_threshold = int(float(np.percentile(noise_energies, 95)) * noise_multiplier)
+            noise_threshold = int(float(np.percentile(noise_energies, 95)) * noise_multiplier) if noise_energies else 0
             adaptive_threshold = max(minimum_threshold, noise_threshold)
             speech_frame = not calibrating and vad_speech and voice_like and energy >= adaptive_threshold
             confirmed_onset = speech_frame and sustained_voice
@@ -165,7 +169,7 @@ def detect_phrase(
                     if len(captured) >= max_frames:
                         return finish("max_phrase")
                     continue
-                if idle_frames >= idle_limit:
+                if idle_limit is not None and idle_frames >= idle_limit:
                     return finish("timeout")
                 continue
 
@@ -216,24 +220,33 @@ def no_stderr():
 
 
 def play_audio(data: bytes, rate: int, width: int = 2, device_index=None):
+    import pyaudio
+
     with no_stderr():
         pa = pyaudio.PyAudio()
         try:
-            s = pa.open(format=pyaudio.paInt16, channels=1, rate=rate, output=True, output_device_index=device_index)
+            audio_format = pa.get_format_from_width(width)
+            s = pa.open(format=audio_format, channels=1, rate=rate, output=True, output_device_index=device_index)
             try:
                 s.write(data)
             finally:
-                s.stop_stream()
-                s.close()
+                try:
+                    s.stop_stream()
+                finally:
+                    s.close()
         finally:
             pa.terminate()
 
 
 def save_audio(p: str, data: bytes, rate: int, width: int = 2):
     target = Path(p)
-    if target.is_symlink():
-        target = target.resolve()
-    mode = stat.S_IMODE(target.stat().st_mode) if target.exists() else None
+    try:
+        info = os.lstat(target)
+    except FileNotFoundError:
+        info = None
+    if info is not None and stat.S_ISLNK(info.st_mode):
+        raise OSError(f"Refusing to write through symlink: {target}")
+    mode = stat.S_IMODE(info.st_mode) if info is not None else None
     fd, pending = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
     pending_path = Path(pending)
     try:
@@ -254,8 +267,8 @@ def save_audio(p: str, data: bytes, rate: int, width: int = 2):
 
 def synthesize_pcm16(provider, text: str) -> tuple[bytes, int]:
     """Synthesize normalized samples while preserving the provider's rate."""
-    samples = provider.synthesize(text)
-    data = (samples * 32767 * 0.9).astype("int16").tobytes()
+    samples = np.asarray(provider.synthesize(text), dtype=np.float32)
+    data = np.clip(samples * 32767 * 0.9, -32768, 32767).astype("int16").tobytes()
     return data, int(getattr(provider, "sample_rate", 44100))
 
 
@@ -264,18 +277,29 @@ class MicStream:
 
     def __init__(self, rate=16000, chunk=1024, device_index=None):
         self.rate, self.chunk, self.device_index = rate, chunk, device_index
-        with no_stderr():
-            self._audio = pyaudio.PyAudio()
+        self._audio = None
         self._queue = queue.Queue(maxsize=max(8, rate * 2 // chunk))
         self._stream = None
         self._frame_carry = b""
         self._noise_energies = deque(maxlen=50)
         self._capture_lock = threading.Lock()
         self._suspended = threading.Event()
+        self._suspend_generation = 0
 
     def __enter__(self):
+        import pyaudio
+
+        if isinstance(getattr(self, "_queue", None), queue.Queue) and isinstance(
+            getattr(self, "_capture_lock", None), type(threading.Lock())
+        ):
+            with self._capture_lock:
+                self._clear_pending_locked()
+        if isinstance(getattr(self, "_suspended", None), threading.Event):
+            self._suspended.clear()
         try:
             with no_stderr():
+                if getattr(self, "_audio", None) is None:
+                    self._audio = pyaudio.PyAudio()
                 try:
                     self._stream = self._audio.open(
                         format=pyaudio.paInt16,
@@ -303,11 +327,12 @@ class MicStream:
                     else:
                         raise
         except Exception:
-            try:
-                self._audio.terminate()
-            except Exception:
-                pass
-            self._audio = None
+            if self._audio is not None:
+                try:
+                    self._audio.terminate()
+                except Exception:
+                    pass
+                self._audio = None
             raise
         return self
 
@@ -330,6 +355,7 @@ class MicStream:
                 pass
             self._audio = None
         with self._capture_lock:
+            self._suspend_generation = getattr(self, "_suspend_generation", 0) + 1
             self._clear_pending_locked()
             try:
                 self._queue.put_nowait(None)
@@ -337,6 +363,8 @@ class MicStream:
                 pass
 
     def _callback(self, in_data, frame_count, time_info, status):
+        import pyaudio
+
         with self._capture_lock:
             if self._suspended.is_set():
                 return None, pyaudio.paContinue
@@ -357,11 +385,13 @@ class MicStream:
         """Drop microphone input until capture is resumed."""
         with self._capture_lock:
             self._suspended.set()
+            self._suspend_generation = getattr(self, "_suspend_generation", 0) + 1
             self._clear_pending_locked()
 
     def resume(self):
         """Resume with only audio recorded after this call."""
         with self._capture_lock:
+            self._suspend_generation = getattr(self, "_suspend_generation", 0) + 1
             self._clear_pending_locked()
             self._suspended.clear()
 
@@ -369,6 +399,7 @@ class MicStream:
         """Immediately unblock queue consumers on exit."""
         with self._capture_lock:
             self._suspended.set()
+            self._suspend_generation = getattr(self, "_suspend_generation", 0) + 1
             self._clear_pending_locked()
             try:
                 self._queue.put_nowait(None)
@@ -386,6 +417,7 @@ class MicStream:
                     self._frame_carry = self._frame_carry[frame_bytes:]
                 else:
                     frame = None
+                generation = getattr(self, "_suspend_generation", 0)
             if frame is not None:
                 yield frame
                 if stop_check and stop_check():
@@ -400,7 +432,7 @@ class MicStream:
             if stop_check and stop_check():
                 return
             with self._capture_lock:
-                if not self._suspended.is_set():
+                if not self._suspended.is_set() and generation == getattr(self, "_suspend_generation", 0):
                     self._frame_carry += chunk
 
     def capture_phrase(
@@ -424,6 +456,7 @@ class MicStream:
             rate=self.rate,
             threshold=threshold,
             silence_limit=silence_limit,
+            idle_timeout_ms=None,
             stop_check=stop_check,
             ignore_check=ignore_check,
             volume_callback=report_volume,

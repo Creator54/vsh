@@ -42,18 +42,30 @@ def _is_vsh_active_on_this_terminal() -> bool:
         return False
 
 
+def _resolve_inner_shell(*candidates: str) -> str:
+    import shutil
+
+    for candidate in candidates:
+        if not candidate or os.path.basename(candidate) == "vsh":
+            continue
+        if os.path.isabs(candidate):
+            return candidate
+        resolved = shutil.which(candidate)
+        if resolved:
+            return resolved
+    return shutil.which("bash") or shutil.which("sh") or "/bin/sh"
+
+
 # Programs invoke $SHELL with `-c`, so handle it before Typer parses the arguments.
 if len(sys.argv) >= 3 and sys.argv[1] == "-c":
     try:
-        cfg = load_config()
-        inner = cfg.shell.inner_shell or os.environ.get("SHELL") or "/bin/bash"
+        cfg = load_config(allow_setup=False)
+        configured_shell = cfg.shell.inner_shell
     except Exception:
-        inner = os.environ.get("SHELL") or "/bin/bash"
+        configured_shell = ""
 
-    if "vsh" in inner:
-        inner = "/bin/bash"
-
-    os.execv(inner, [inner, "-c"] + sys.argv[2:])
+    inner = _resolve_inner_shell(configured_shell, os.environ.get("SHELL", ""))
+    os.execvp(inner, [inner, "-c", *sys.argv[2:]])
 
 
 def setup_logger(v: bool):
@@ -131,11 +143,11 @@ def _get_typer_app():
     ):
         """Start an interactive terminal controlled by voice."""
         setup_logger(v)
+        if ctx.invoked_subcommand is not None:
+            return
         if _is_vsh_active_on_this_terminal():
             logger.warning("Already running inside VSH on this terminal")
             raise typer.Exit(0)
-        if ctx.invoked_subcommand is not None:
-            return
 
         config = load_config()
 
@@ -174,6 +186,7 @@ def _get_typer_app():
             pty_shell.run()
         except Exception as e:
             logger.error(f"Shell crashed: {e}")
+            raise typer.Exit(code=1) from e
 
     @app_obj.command()
     def stt(
@@ -182,7 +195,11 @@ def _get_typer_app():
         """Convert microphone input or an audio file to text."""
         config = load_config()
 
-        stt_provider = resolve_stt(config)
+        try:
+            stt_provider = resolve_stt(config, raise_errors=True)
+        except Exception as error:
+            typer.echo(f"Error: Speech recognition provider failed to initialize: {error}", err=True)
+            raise typer.Exit(code=1) from error
         if not stt_provider:
             typer.echo("Error: Speech recognition provider not configured. Run 'vsh setup' to configure.", err=True)
             raise typer.Exit(code=1)
@@ -191,9 +208,16 @@ def _get_typer_app():
         elif file:
             import wave
 
-            with wave.open(file, "rb") as f:
-                data = f.readframes(f.getnframes())
-                rate = f.getframerate()
+            try:
+                with wave.open(file, "rb") as f:
+                    if f.getnchannels() != 1 or f.getsampwidth() != 2 or f.getcomptype() != "NONE":
+                        typer.echo("Error: WAV file must be uncompressed mono 16-bit PCM.", err=True)
+                        raise typer.Exit(code=1)
+                    data = f.readframes(f.getnframes())
+                    rate = f.getframerate()
+            except (OSError, wave.Error) as error:
+                typer.echo(f"Error: Failed to read WAV file '{file}': {error}", err=True)
+                raise typer.Exit(code=1) from error
             res = stt_provider.transcribe_stream([data], rate=rate)
         else:
             if VERBOSE:
@@ -238,18 +262,25 @@ def _get_typer_app():
 
         from vsh.core.audio import no_stderr
 
+        if config.tts.provider in ("", "none"):
+            typer.echo("Error: Voice output provider is disabled. Run 'vsh setup' to configure.", err=True)
+            raise typer.Exit(code=1)
+
         with no_stderr():
             tts_provider = resolve_tts(config)
-            if not tts_provider:
-                from vsh.providers.supertonic import SupertonicTTSProvider
-
-                tts_provider = SupertonicTTSProvider(voice="F1")
+        if not tts_provider:
+            typer.echo(f"Error: Failed to initialize voice output provider '{config.tts.provider}'.", err=True)
+            raise typer.Exit(code=1)
 
         if VERBOSE:
             logger.info("Speaking")
         from vsh.core.audio import play_audio, save_audio, synthesize_pcm16
 
-        data, rate = synthesize_pcm16(tts_provider, text)
+        try:
+            data, rate = synthesize_pcm16(tts_provider, text)
+        except Exception as error:
+            typer.echo(f"Error: Speech synthesis failed: {error}", err=True)
+            raise typer.Exit(code=1) from error
 
         if save:
             save_audio(save, data, rate)
@@ -277,14 +308,16 @@ def _get_typer_app():
         config = load_config()
         import shlex
 
-        config.shell.inner_shell = os.environ.get("SHELL") or "/bin/bash"
-        config.shell.inner_shell_args = [config.shell.inner_shell, "-c", shlex.join(ctx.args)]
+        shell_bin = _resolve_inner_shell(os.environ.get("SHELL", ""), config.shell.inner_shell)
+        config.shell.inner_shell = shell_bin
+        config.shell.inner_shell_args = [shell_bin, "-c", shlex.join(ctx.args)]
 
-        pty_shell = PtyShell(config, verbose=VERBOSE)
+        pty_shell = PtyShell(config, verbose=VERBOSE, wrap=True)
         try:
             pty_shell.run()
         except Exception as e:
             logger.error(f"Shell crashed: {e}")
+            raise typer.Exit(code=1) from e
 
     @app_obj.command()
     def bind():
@@ -391,6 +424,6 @@ if __name__ == "__main__":
             pty_shell.run()
         except Exception as e:
             sys.stderr.write(f"Shell crashed: {e}\n")
-        os._exit(0)
+            sys.exit(1)
     else:
         _get_typer_app()()

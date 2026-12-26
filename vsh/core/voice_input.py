@@ -47,6 +47,7 @@ class VoiceInputThread(threading.Thread):
         capture_started_callback=None,
         capture_stopped_callback=None,
         error_callback=None,
+        include_generation: bool = False,
     ):
         super().__init__(name="VoiceInputThread", daemon=True)
         self.stt_queue = stt_queue
@@ -60,6 +61,7 @@ class VoiceInputThread(threading.Thread):
         self.capture_started_callback = capture_started_callback
         self.capture_stopped_callback = capture_stopped_callback
         self.error_callback = error_callback
+        self.include_generation = include_generation
 
         self.is_listening = False
         self.should_exit = False
@@ -75,6 +77,10 @@ class VoiceInputThread(threading.Thread):
         self._active_stream = None
         self._microphone_lease = None
         self._listen_generation = 0
+
+    @property
+    def listen_generation(self) -> int:
+        return self._listen_generation
 
     def suppress_input(self, duration: float = 0.6):
         """Ignore brief audio caused by a known keypress."""
@@ -109,6 +115,8 @@ class VoiceInputThread(threading.Thread):
             self._listen_generation += 1
             listening = self.is_listening
             if not listening:
+                with self._processing_lock:
+                    self.is_processing = False
                 self._abort_active_stream()
             self._toggle_event.set()
             if self.state_callback:
@@ -235,8 +243,19 @@ class VoiceInputThread(threading.Thread):
             self._finish_processing()
             return False
 
-        self.stt_queue.put(text)
+        if self.include_generation:
+            item_generation = self._listen_generation if generation is None else generation
+            self.stt_queue.put((item_generation, text))
+        else:
+            self.stt_queue.put(text)
         return True
+
+    def _report_fatal_error(self, generation: int, message: str) -> None:
+        if self._disable_listening(generation):
+            if self.error_callback:
+                self.error_callback(message)
+            else:
+                logger.error(f"Voice thread error: {message}")
 
     def run(self):
         while not self.should_exit:
@@ -248,70 +267,89 @@ class VoiceInputThread(threading.Thread):
             if self.should_exit:
                 break
 
+            with self._toggle_lock:
+                generation = self._listen_generation
             try:
-                with self._toggle_lock:
-                    generation = self._listen_generation
-                try:
-                    self.load_model()
-                except Exception as e:
-                    self._disable_listening(generation)
-                    if self.error_callback:
-                        self.error_callback(str(e))
-                    else:
-                        logger.error(f"Voice thread error: {e}")
-                    continue
-                if not self._session_enabled(generation):
-                    continue
-
-                from vsh.core.microphone import acquire_microphone, release_microphone
-
-                lease = acquire_microphone()
-                if lease is None:
-                    disabled = self._disable_listening(generation)
-                    if disabled:
-                        logger.warning("Microphone is already in use by another VSH session")
-                    continue
-
-                with self._toggle_lock:
-                    keep_lease = self._session_enabled(generation) and not self.should_exit
-                    if keep_lease:
-                        self._microphone_lease = lease
-                if not keep_lease:
-                    release_microphone(lease)
-                    continue
-
-                from vsh.core.audio import MicStream
-
-                monitor_started = False
-                try:
-                    with MicStream(device_index=self.device_index) as stream:
-                        self._set_active_stream(stream)
-                        try:
-                            if self.capture_started_callback:
-                                self.capture_started_callback()
-                            monitor_started = True
-                            while self._session_enabled(generation) and not self.should_exit:
-                                if not self._capture_enabled(generation) or self.is_processing:
-                                    self._toggle_event.wait(timeout=0.1)
-                                    self._toggle_event.clear()
-                                    continue
-
-                                self.process_once(stream, generation)
-                        finally:
-                            self._set_active_stream(None)
-                finally:
-                    try:
-                        if monitor_started and self.capture_stopped_callback:
-                            self.capture_stopped_callback()
-                    finally:
-                        with self._toggle_lock:
-                            if self._microphone_lease is lease:
-                                self._microphone_lease = None
-                        release_microphone(lease)
-
+                self.load_model()
             except Exception as e:
-                self._finish_processing()
-                logger.error(f"Voice thread error: {e}")
-                time.sleep(1)  # Avoid a tight retry loop after device failures.
+                self._report_fatal_error(generation, str(e))
+                continue
+            if not self._session_enabled(generation):
+                continue
+
+            from vsh.core.microphone import acquire_microphone, release_microphone
+
+            try:
+                lease = acquire_microphone()
+            except Exception as e:
+                self._report_fatal_error(generation, str(e))
+                continue
+            if lease is None:
+                disabled = self._disable_listening(generation)
+                if disabled:
+                    logger.warning("Microphone is already in use by another VSH session")
+                continue
+
+            with self._toggle_lock:
+                keep_lease = self._session_enabled(generation) and not self.should_exit
+                if keep_lease:
+                    self._microphone_lease = lease
+            if not keep_lease:
+                release_microphone(lease)
+                continue
+
+            from vsh.core.audio import MicStream
+
+            monitor_started = False
+            consecutive_errors = 0
+            try:
+                try:
+                    stream_ctx = MicStream(device_index=self.device_index)
+                    stream = stream_ctx.__enter__()
+                except Exception as e:
+                    self._finish_processing()
+                    self._report_fatal_error(generation, str(e))
+                    continue
+
+                try:
+                    self._set_active_stream(stream)
+                    try:
+                        if self.capture_started_callback:
+                            self.capture_started_callback()
+                        monitor_started = True
+                        while self._session_enabled(generation) and not self.should_exit:
+                            if not self._capture_enabled(generation) or self.is_processing:
+                                self._toggle_event.wait(timeout=0.1)
+                                self._toggle_event.clear()
+                                continue
+
+                            try:
+                                self.process_once(stream, generation)
+                                consecutive_errors = 0
+                            except Exception as e:
+                                self._finish_processing()
+                                consecutive_errors += 1
+                                if consecutive_errors >= 3:
+                                    self._report_fatal_error(generation, str(e))
+                                    break
+                                if self.error_callback:
+                                    self.error_callback(str(e))
+                                else:
+                                    logger.error(f"Voice thread error: {e}")
+                                self._toggle_event.wait(timeout=1)
+                                self._toggle_event.clear()
+                    finally:
+                        self._set_active_stream(None)
+                finally:
+                    stream_ctx.__exit__(None, None, None)
+            finally:
+                try:
+                    if monitor_started and self.capture_stopped_callback:
+                        self.capture_stopped_callback()
+                finally:
+                    with self._toggle_lock:
+                        if self._microphone_lease is lease:
+                            self._microphone_lease = None
+                    release_microphone(lease)
 
         logger.debug("Voice input thread exiting cleanly.")

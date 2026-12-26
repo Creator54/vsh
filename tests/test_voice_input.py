@@ -488,3 +488,59 @@ def test_voice_thread_is_daemon_and_stops_cleanly():
     thread.stop()
     assert thread.should_exit
     assert not thread.is_listening
+
+
+def test_device_open_failure_disables_listening_via_error_callback(tmp_path: Path):
+    error_reported = threading.Event()
+    errors: list[str] = []
+    states: list[VoiceState | None] = []
+
+    def report_error(message):
+        errors.append(message)
+        error_reported.set()
+
+    thread = VoiceInputThread(queue.Queue(), state_callback=states.append, error_callback=report_error)
+    thread.model_loaded = True
+    thread.is_listening = True
+
+    class FailingStream:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            raise OSError("no input device")
+
+        def __exit__(self, *_args):
+            pass
+
+    with (
+        patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(tmp_path)}),
+        patch("vsh.core.audio.MicStream", FailingStream),
+    ):
+        thread.start()
+        assert error_reported.wait(timeout=1)
+        was_listening = thread.is_listening
+        thread.stop()
+        thread.join(timeout=2)
+
+    assert not was_listening
+    assert states[-1] is None
+    assert errors == ["no input device"]
+
+
+def test_acquire_microphone_rejects_symlinks_and_unsafe_directory_mode(tmp_path: Path):
+    import pytest
+
+    runtime_dir = tmp_path / "vsh"
+    runtime_dir.mkdir(mode=0o755)
+    with patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(tmp_path)}):
+        with pytest.raises(PermissionError):
+            acquire_microphone()
+
+    os.chmod(runtime_dir, 0o700)
+    target = tmp_path / "outside"
+    target.write_text("keep")
+    (runtime_dir / "microphone.lock").symlink_to(target)
+    with patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(tmp_path)}):
+        with pytest.raises(OSError):
+            acquire_microphone()

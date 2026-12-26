@@ -713,12 +713,27 @@ class OverlayTests(unittest.TestCase):
             patch("os.waitpid", side_effect=[(0, 0), (4321, 0)]) as waitpid,
             patch("os.getpgid", return_value=4321),
             patch("os.killpg") as killpg,
+            patch("time.monotonic", side_effect=[0.0, 1.0]),
         ):
             shell._reap_shell()
 
         self.assertEqual(waitpid.call_args_list[0].args, (4321, os.WNOHANG))
         self.assertEqual(waitpid.call_args_list[1].args, (4321, 0))
         killpg.assert_called_once_with(4321, pty_module.signal.SIGKILL)
+
+    def test_reap_shell_allows_graceful_exit_before_sigkill(self):
+        shell = self._make_shell("none")
+        shell.shell_pid = 4321
+
+        with (
+            patch("os.waitpid", side_effect=[(0, 0), (4321, 0)]),
+            patch("os.killpg") as killpg,
+            patch("time.monotonic", side_effect=[0.0, 0.01, 0.02]),
+            patch("time.sleep"),
+        ):
+            shell._reap_shell()
+
+        killpg.assert_not_called()
 
     def test_parent_startup_failure_still_restores_and_reaps(self):
         shell = self._make_shell("none")
@@ -766,6 +781,128 @@ class OverlayTests(unittest.TestCase):
             shell._kill_foreground_process_group()
 
         killpg.assert_called_once_with(9876, pty_module.signal.SIGKILL)
+
+    def test_cleanup_skips_zero_and_negative_foreground_process_groups(self):
+        shell = self._make_shell("none")
+        shell.shell_pid = 4321
+
+        for pgrp in (0, -1, 4321):
+            with patch("os.tcgetpgrp", return_value=pgrp), patch("os.killpg") as killpg:
+                shell._kill_foreground_process_group()
+            killpg.assert_not_called()
+
+    def test_wrap_mode_injects_without_osc133_markers(self):
+        cfg = VshConfig()
+        cfg.tts.provider = "none"
+        with patch("vsh.core.pty_shell.VoiceInputThread", side_effect=lambda *_args, **_kw: _FakeVoiceThread()):
+            shell = PtyShell(cfg, wrap=True)
+        shell.master_fd = 7
+        shell.shell_pid = 4321
+        shell.voice_thread.is_listening = True
+
+        with patch("os.tcgetpgrp", return_value=9999), patch("os.write") as write:
+            self.assertTrue(shell._inject_command("explain this", expected_revision=0))
+        write.assert_called_once_with(7, b"explain this")
+
+    def test_unreviewed_command_sanitizes_controls_and_handles_partial_writes(self):
+        shell = self._make_shell("none")
+        shell.config.shell.auto_submit = False
+        writes = []
+
+        def partial_write(_fd, data):
+            chunk = bytes(data[:4])
+            writes.append(chunk)
+            return len(chunk)
+
+        with patch("os.write", side_effect=partial_write):
+            self.assertTrue(shell._inject_command("echo hi\nrm -rf /\x1b[2J\x03"))
+
+        self.assertEqual(b"".join(writes), b"echo hi rm -rf /[2J")
+
+    def test_io_loop_drains_pty_output_after_stdin_eof(self):
+        shell = self._make_shell("none")
+        stdin_fd = 0
+        shell.master_fd = 7
+        select_calls = [([0], [], []), ([7], [], []), ([7], [], [])]
+        stdout_buf = MagicMock()
+
+        def fake_select(r_fds, *_args):
+            if len(select_calls) == 2:
+                self.assertEqual(r_fds, [7])
+            return select_calls.pop(0)
+
+        with (
+            patch("sys.stdin.fileno", return_value=stdin_fd),
+            patch("select.select", side_effect=fake_select),
+            patch("os.read", side_effect=[b"", b"output line\n", b""]),
+            patch("os.write", return_value=1) as write,
+            patch("sys.stdout") as stdout,
+        ):
+            stdout.buffer = stdout_buf
+            shell._io_loop()
+
+        write.assert_called_once_with(7, b"\x04")
+        stdout_buf.write.assert_called_once_with(b"output line\n")
+
+    def test_stop_mic_monitor_resets_system_mic_muted(self):
+        shell = self._make_shell("none")
+        monitor = MagicMock()
+        shell.mic_monitor = monitor
+        shell._system_mic_muted = True
+
+        shell._stop_mic_monitor()
+
+        self.assertIsNone(shell._system_mic_muted)
+        self.assertIsNone(shell.voice_thread.system_mic_muted)
+
+    def test_user_started_typing_does_not_paint_cursor_when_voice_inactive(self):
+        shell = self._make_shell("auto")
+        shell.indicator.mode = "cursor"
+        shell.voice_thread.is_listening = False
+        shell._current_cursor_state = None
+        buf = MagicMock()
+
+        with patch("sys.stdout") as stdout:
+            stdout.buffer = buf
+            shell._user_started_typing()
+
+        buf.write.assert_not_called()
+
+    def test_stale_listen_generation_phrase_is_dropped(self):
+        shell = self._make_shell("none")
+        shell.voice_thread.listen_generation = 2
+        shell.thinker = MagicMock()
+        shell.stt_queue.put((1, "stale phrase"))
+        shell.stt_queue.put(None)
+
+        with patch.object(shell, "_set_cursor_state") as set_state, patch.object(shell, "_publish_reply") as publish:
+            shell._pipeline_worker()
+
+        shell.thinker.ask.assert_not_called()
+        set_state.assert_not_called()
+        publish.assert_not_called()
+
+    def test_start_http_server_runs_before_setup_terminal(self):
+        shell = self._make_shell("none")
+        order = []
+
+        with (
+            patch("vsh.core.pty_shell.pty.fork", return_value=(4321, 7)),
+            patch("vsh.core.pty_shell.signal.signal"),
+            patch.object(shell, "_handle_sigwinch"),
+            patch.object(shell, "_start_http_server", side_effect=lambda: order.append("http")),
+            patch.object(shell, "_setup_terminal", side_effect=lambda: order.append("tty")),
+            patch.object(shell.indicator, "select_mode"),
+            patch("threading.Thread"),
+            patch.object(shell, "_io_loop"),
+            patch.object(shell, "_restore_terminal"),
+            patch("vsh.core.pty_shell.os.tcgetpgrp", return_value=4321),
+            patch("vsh.core.pty_shell.os.close"),
+            patch.object(shell, "_reap_shell"),
+        ):
+            shell.run()
+
+        self.assertEqual(order, ["http", "tty"])
 
 
 class TestHeadlessImport(unittest.TestCase):

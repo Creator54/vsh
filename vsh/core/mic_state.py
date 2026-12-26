@@ -1,4 +1,7 @@
+import codecs
 import json
+import os
+import select
 import shutil
 import subprocess
 import threading
@@ -21,7 +24,10 @@ class JsonStreamDecoder:
                 break
             try:
                 value, end = self._decoder.raw_decode(self._buffer)
-            except json.JSONDecodeError:
+            except json.JSONDecodeError as error:
+                if "\n" in self._buffer[error.pos :]:
+                    _, self._buffer = self._buffer.split("\n", 1)
+                    continue
                 if len(self._buffer) > 16 * 1024 * 1024:
                     self._buffer = ""
                 break
@@ -55,6 +61,9 @@ class PipeWireState:
                 self._update_metadata(item.get("metadata"))
 
             info = item.get("info")
+            if info is None and isinstance(object_id, int):
+                self._sources.pop(object_id, None)
+                continue
             if not isinstance(info, dict) or not isinstance(object_id, int):
                 continue
             props = info.get("props")
@@ -108,24 +117,31 @@ class PipeWireMicMonitor(threading.Thread):
         self._stop_event = threading.Event()
         self._process_lock = threading.Lock()
         self._process = None
+        self._wakeup_w: int | None = None
 
     @property
     def available(self) -> bool:
         return self._command is not None
 
+    def _emit(self, value: bool | None) -> None:
+        try:
+            self._callback(value)
+        except Exception as error:
+            logger.debug("PipeWire microphone state callback failed: {}", error)
+
     def stop(self):
         self._stop_event.set()
         with self._process_lock:
             process = self._process
+            if self._wakeup_w is not None:
+                try:
+                    os.write(self._wakeup_w, b"\x00")
+                except OSError:
+                    pass
         if process and process.poll() is None:
             try:
                 process.terminate()
             except OSError:
-                pass
-            try:
-                if process.stdout:
-                    process.stdout.close()
-            except (OSError, ValueError):
                 pass
 
     @staticmethod
@@ -148,10 +164,27 @@ class PipeWireMicMonitor(threading.Thread):
                 process.wait()
             except OSError:
                 pass
+        close = getattr(getattr(process, "stdout", None), "close", None)
+        if callable(close):
+            try:
+                close()
+            except (OSError, ValueError):
+                pass
+
+    @staticmethod
+    def _stdout_fd(stdout) -> int | None:
+        fileno = getattr(stdout, "fileno", None)
+        if not callable(fileno):
+            return None
+        try:
+            fd = fileno()
+        except (OSError, ValueError):
+            return None
+        return fd if isinstance(fd, int) and fd >= 0 else None
 
     def run(self):
         if not self._command:
-            self._callback(None)
+            self._emit(None)
             return
 
         last_state = object()
@@ -159,7 +192,12 @@ class PipeWireMicMonitor(threading.Thread):
             decoder = JsonStreamDecoder()
             state = PipeWireState()
             process = None
+            wakeup_r, wakeup_w = os.pipe()
             try:
+                with self._process_lock:
+                    if self._stop_event.is_set():
+                        break
+                    self._wakeup_w = wakeup_w
                 process = subprocess.Popen(
                     [self._command, "--monitor"],
                     stdout=subprocess.PIPE,
@@ -174,14 +212,41 @@ class PipeWireMicMonitor(threading.Thread):
                     continue
                 if process.stdout is None:
                     raise OSError("pw-dump stdout is unavailable")
-                for line in process.stdout:
-                    if self._stop_event.is_set():
-                        break
-                    for document in decoder.feed(line):
-                        current = state.update(document)
+
+                def handle_chunk(chunk: str, doc_decoder=decoder, pipewire_state=state) -> None:
+                    nonlocal last_state
+                    for document in doc_decoder.feed(chunk):
+                        current = pipewire_state.update(document)
                         if current != last_state:
                             last_state = current
-                            self._callback(current)
+                            self._emit(current)
+
+                stdout_fd = self._stdout_fd(process.stdout)
+                if stdout_fd is not None:
+                    text_decoder = codecs.getincrementaldecoder("utf-8")("replace")
+                    while not self._stop_event.is_set():
+                        try:
+                            ready, _, _ = select.select([stdout_fd, wakeup_r], [], [])
+                        except InterruptedError:
+                            continue
+                        if wakeup_r in ready or self._stop_event.is_set():
+                            break
+                        if stdout_fd in ready:
+                            try:
+                                raw = os.read(stdout_fd, 4096)
+                            except InterruptedError:
+                                continue
+                            if not raw:
+                                trailing = text_decoder.decode(b"", final=True)
+                                if trailing:
+                                    handle_chunk(trailing)
+                                break
+                            handle_chunk(text_decoder.decode(raw))
+                else:
+                    for line in process.stdout:
+                        if self._stop_event.is_set():
+                            break
+                        handle_chunk(line)
             except (OSError, ValueError) as error:
                 if not self._stop_event.is_set():
                     logger.debug("PipeWire microphone monitor unavailable: {}", error)
@@ -189,10 +254,16 @@ class PipeWireMicMonitor(threading.Thread):
                 with self._process_lock:
                     if self._process is process:
                         self._process = None
+                    self._wakeup_w = None
+                    for fd in (wakeup_r, wakeup_w):
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
                 self._reap(process)
 
             if self._stop_event.wait(1):
                 break
             if last_state is not None:
                 last_state = None
-                self._callback(None)
+                self._emit(None)

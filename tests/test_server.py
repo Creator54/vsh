@@ -195,8 +195,8 @@ def test_symlinked_runtime_subdirectory_is_rejected(tmp_path):
 
 
 def test_concurrent_output_reads_stay_isolated():
-    first = serve(shell(b"one"))
-    second = serve(shell(b"two"))
+    first = serve(shell(b"one"), instance_id="a")
+    second = serve(shell(b"two"), instance_id="b")
     try:
         with ThreadPoolExecutor(max_workers=4) as pool:
             results = list(
@@ -208,10 +208,30 @@ def test_concurrent_output_reads_stay_isolated():
         close(second)
 
 
+def test_server_class_initializes_socket_identity_and_ignores_client_disconnect(tmp_path):
+    from vsh.core.server import VshHTTPServer, make_handler
+
+    assert VshHTTPServer.socket_identity is None
+    server = serve(shell(b"ok"), instance_id="disc")
+    try:
+        with closing(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)) as client:
+            client.connect(server.server_address)
+            client.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        handler_cls = make_handler(shell(b"ok"), "disc")
+        handler = handler_cls.__new__(handler_cls)
+        handler.send_response = lambda _code: None
+        handler.send_header = lambda *_args: None
+        handler.end_headers = lambda: None
+        handler.wfile = SimpleNamespace(write=lambda _b: (_ for _ in ()).throw(BrokenPipeError()))
+        handler._send(200, {"status": "ok"})
+    finally:
+        close(server)
+
+
 def test_fallback_is_private(tmp_path, monkeypatch):
     monkeypatch.delenv("XDG_RUNTIME_DIR")
     monkeypatch.setattr("tempfile.gettempdir", lambda: str(tmp_path))
-    server = serve(shell())
+    server = serve(shell(), instance_id="fb")
     try:
         assert os.path.dirname(server.server_address) == str(tmp_path / f"vsh-{os.getuid()}")
         assert stat.S_IMODE(os.stat(os.path.dirname(server.server_address)).st_mode) == 0o700

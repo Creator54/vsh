@@ -8,6 +8,7 @@ import re
 import secrets
 import socket
 import stat
+import sys
 import tempfile
 import threading
 from contextlib import contextmanager
@@ -33,11 +34,14 @@ def make_handler(shell, instance_id: str):
 
         def _send(self, code, obj):
             body = json.dumps(obj).encode()
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
         def do_GET(self):
             if self.path.rstrip("/") == "/health":
@@ -124,6 +128,13 @@ def _remove_stale(path):
 
 class VshHTTPServer(ThreadingUnixStreamServer):
     daemon_threads = True
+    socket_identity: tuple[int, int] | None = None
+
+    def handle_error(self, request, client_address):
+        _, exc, _ = sys.exc_info()
+        if isinstance(exc, BrokenPipeError | ConnectionResetError):
+            return
+        super().handle_error(request, client_address)
 
     def server_close(self):
         super().server_close()

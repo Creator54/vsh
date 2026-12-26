@@ -161,3 +161,67 @@ def test_pipewire_monitor_stop_catches_process_published_after_stop():
 
     assert not monitor.is_alive()
     assert process.returncode is not None
+
+
+def test_pipewire_state_removes_destroyed_source_when_info_is_null():
+    state = PipeWireState()
+    assert state.update([_source(11, "usb-mic", True), _default_source("usb-mic")]) is True
+
+    assert state.update([{"id": 11, "type": "PipeWire:Interface:Node", "info": None}]) is None
+    assert state.update([_source(12, "usb-mic", False)]) is False
+
+
+def test_json_stream_decoder_recovers_from_malformed_lines_and_keeps_multiline():
+    decoder = JsonStreamDecoder()
+
+    assert decoder.feed("warning: pipewire notice\n") == []
+    assert decoder.feed('[\n  {"id": 1}\n') == []
+    assert decoder.feed(']\nbad json line\n[{"id": 2}]\n') == [[{"id": 1}], [{"id": 2}]]
+
+
+def test_pipewire_monitor_stop_wakes_without_closing_stdout_across_threads():
+    import os
+
+    read_fd, write_fd = os.pipe()
+    stdout = os.fdopen(read_fd, "r", encoding="utf-8")
+    closed_by_stop = []
+
+    class LiveProcess:
+        def __init__(self):
+            self.stdout = stdout
+            self.returncode = None
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            closed_by_stop.append("terminated")
+
+        def kill(self):
+            self.returncode = -9
+
+        def wait(self, timeout=None):
+            self.returncode = self.returncode or 0
+            return self.returncode
+
+    process = LiveProcess()
+    with patch("vsh.core.mic_state.shutil.which", return_value="/bin/pw-dump"):
+        monitor = PipeWireMicMonitor(lambda _state: None)
+    with patch("vsh.core.mic_state.subprocess.Popen", return_value=process):
+        monitor.start()
+        while monitor._wakeup_w is None:
+            threading.Event().wait(0.01)
+        monitor.stop()
+        assert not stdout.closed
+        monitor.join(timeout=1)
+
+    os.close(write_fd)
+    assert not monitor.is_alive()
+    assert "terminated" in closed_by_stop
+
+
+def test_pipewire_monitor_ignores_callback_exceptions():
+    with patch("vsh.core.mic_state.shutil.which", return_value=None):
+        monitor = PipeWireMicMonitor(lambda _state: (_ for _ in ()).throw(RuntimeError("boom")))
+
+    monitor.run()
