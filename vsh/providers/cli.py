@@ -1,8 +1,42 @@
 import os
-import shlex
 import signal
 import subprocess
 import threading
+
+
+def _bind_prompt_arg(command: str) -> tuple[str, bool]:
+    """Rewrite {}, "{}", and '{}' placeholders to positional "$1"."""
+    out: list[str] = []
+    i, n = 0, len(command)
+    in_double = False
+    replaced = False
+    while i < n:
+        ch = command[i]
+        if ch == "\\" and i + 1 < n:
+            out.append(command[i : i + 2])
+            i += 2
+        elif ch == "'" and not in_double:
+            if command.startswith("'{}'", i):
+                out.append('"$1"')
+                replaced = True
+                i += 4
+            else:
+                end = command.find("'", i + 1)
+                chunk = command[i:] if end == -1 else command[i : end + 1]
+                out.append(chunk)
+                i += len(chunk)
+        elif ch == '"':
+            in_double = not in_double
+            out.append(ch)
+            i += 1
+        elif command.startswith("{}", i):
+            out.append("$1" if in_double else '"$1"')
+            replaced = True
+            i += 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out), replaced
 
 
 class CliThinker:
@@ -59,20 +93,21 @@ class CliThinker:
 
     def ask(self, prompt: str) -> str:
         if not prompt.strip():
-            return "echo 'I did not catch that.'\n"
+            return "I did not catch that."
         if self._cancelled.is_set():
             return ""
         try:
-            cmd = self.command
-            stdin_input: str | None = prompt
-
-            if "{}" in cmd:
-                cmd = cmd.replace("{}", shlex.quote(prompt))
-                stdin_input = None
+            script, uses_arg = _bind_prompt_arg(self.command)
+            if uses_arg:
+                cmd_args = ["sh", "-c", script, "vsh", prompt]
+                stdin_input: str | None = None
+            else:
+                cmd_args = ["sh", "-c", script]
+                stdin_input = prompt
 
             process = subprocess.Popen(
-                cmd,
-                shell=True,
+                cmd_args,
+                shell=False,
                 stdin=subprocess.PIPE if stdin_input is not None else subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -93,7 +128,7 @@ class CliThinker:
                 except (subprocess.TimeoutExpired, OSError, ValueError):
                     self._close_pipes(process)
                     self._reap(process)
-                return "echo 'Command timed out'\n"
+                return "Command timed out"
             except (OSError, ValueError):
                 if self._cancelled.is_set():
                     return ""
@@ -106,6 +141,6 @@ class CliThinker:
                 return ""
             return (stdout or stderr or "").strip()
         except FileNotFoundError:
-            return f"echo {shlex.quote('Command not found: ' + self.command)}\n"
-        except subprocess.SubprocessError as e:
-            return f"echo {shlex.quote('Subprocess error: ' + str(e))}\n"
+            return f"Command not found: {self.command}"
+        except (subprocess.SubprocessError, ValueError) as e:
+            return f"Subprocess error: {e}"

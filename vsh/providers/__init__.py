@@ -1,3 +1,5 @@
+import os
+
 from vsh.core.config import VshConfig
 from vsh.core.logger import logger
 
@@ -47,7 +49,7 @@ def resolve_tts(config: VshConfig):
         elif provider == "supertonic":
             from vsh.providers.supertonic import SupertonicTTSProvider
 
-            return SupertonicTTSProvider()
+            return SupertonicTTSProvider(voice=getattr(config.tts, "model", "F1") or "F1")
         elif provider == "polly":
             from vsh.providers.polly import AwsPollyTTSProvider
 
@@ -64,6 +66,8 @@ def resolve_tts(config: VshConfig):
 
 def resolve_thinker(name: str, config: VshConfig):
     """Find a built-in, configured, or command-line AI provider."""
+    if not name or name == "none":
+        return None
     if name == "echo":
         from vsh.providers.cli import CliThinker
 
@@ -76,11 +80,13 @@ def resolve_thinker(name: str, config: VshConfig):
         )
 
     if name in config.custom_thinkers:
-        profile = config.custom_thinkers[name]
+        profile = dict(config.custom_thinkers[name])
         thinker_type = profile.get("type", "cli")
         if thinker_type == "http":
             from vsh.providers.http import HttpThinker
 
+            if config.llm.api_key and ("VSH_LLM_KEY" in os.environ or not profile.get("api_key")):
+                profile["api_key"] = config.llm.api_key
             return HttpThinker(**profile)
         if thinker_type == "cli":
             from vsh.providers.cli import CliThinker

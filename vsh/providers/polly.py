@@ -1,3 +1,5 @@
+import contextlib
+
 import numpy as np
 from loguru import logger
 
@@ -32,12 +34,14 @@ class AwsPollyTTSProvider:
                 SampleRate="16000",
             )
 
-            if "AudioStream" in response:
-                audio_bytes = response["AudioStream"].read()
-                return decode_pcm16(audio_bytes)
-            logger.error("No AudioStream in Polly response")
-            return np.zeros(1, dtype=np.float32)
+            audio_stream = response.get("AudioStream")
+            if audio_stream is None:
+                raise ValueError("No AudioStream in Polly response")
+
+            with contextlib.closing(audio_stream) as stream:
+                audio_bytes = stream.read()
+            return decode_pcm16(audio_bytes)
 
         except Exception as e:
             logger.error(f"AWS Polly TTS request failed: {e}")
-            return np.zeros(1, dtype=np.float32)
+            raise

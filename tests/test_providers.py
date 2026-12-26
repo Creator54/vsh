@@ -6,12 +6,14 @@ import sys
 import tempfile
 import threading
 import unittest
+import warnings
 from io import BytesIO
 from pathlib import Path
 from types import ModuleType
 from unittest.mock import MagicMock, patch
 
 import numpy as np
+import requests
 
 from vsh.core.config import ProviderConfig, VshConfig
 from vsh.providers import resolve_stt, resolve_tts
@@ -59,6 +61,21 @@ class TestProviders(unittest.TestCase):
         config.tts.provider = "none"
 
         self.assertIsNone(resolve_tts(config))
+
+    def test_resolve_tts_wires_supertonic_voice_from_model(self):
+        config = VshConfig()
+        config.tts.provider = "supertonic"
+        config.tts.model = "M2"
+        provider = resolve_tts(config)
+        self.assertIsInstance(provider, SupertonicTTSProvider)
+        self.assertEqual(provider.voice, "M2")
+
+        config.tts.model = ""
+        default_provider = resolve_tts(config)
+        self.assertEqual(default_provider.voice, "F1")
+
+        with self.assertRaises(ValueError):
+            SupertonicTTSProvider(voice="../evil")
 
     @patch("supertonic.TTS")
     def test_supertonic_tts_synthesis(self, mock_tts_class):
@@ -214,6 +231,21 @@ class TestProviders(unittest.TestCase):
         wav = post.call_args.kwargs["files"]["file"][1]
         np.testing.assert_array_equal(decode_pcm16_wav(wav), np.frombuffer(pcm, dtype=np.int16) / 32768.0)
         self.assertEqual(post.call_args.kwargs["timeout"], 15)
+        self.assertFalse(post.call_args.kwargs["allow_redirects"])
+        self.assertNotIn("language", post.call_args.kwargs["data"])
+
+    @patch("requests.post")
+    def test_http_stt_sarvam_format_and_url_validation(self, post):
+        with self.assertRaises(ValueError):
+            HttpSTTProvider(ProviderConfig(endpoint="file:///etc/passwd"))
+
+        post.return_value = MagicMock(status_code=200)
+        post.return_value.json.return_value = {"transcript": "ls"}
+        provider = HttpSTTProvider(ProviderConfig(endpoint="https://speech.example", api_key="k", format="sarvam"))
+        self.assertEqual(provider.transcribe_stream([b"\x01\x00"]), "ls")
+        self.assertEqual(post.call_args.kwargs["headers"]["api-subscription-key"], "k")
+        self.assertNotIn("Authorization", post.call_args.kwargs["headers"])
+        self.assertFalse(post.call_args.kwargs["allow_redirects"])
 
     @patch("requests.post")
     def test_http_stt_rejects_non_transcript_json(self, post):
@@ -258,6 +290,40 @@ class TestProviders(unittest.TestCase):
         warning.assert_not_called()
 
     @patch("requests.post")
+    def test_sarvam_stt_accepts_rate_and_skips_empty_stream(self, post):
+        post.return_value = MagicMock(status_code=200)
+        post.return_value.json.return_value = {"transcript": "ls"}
+        provider = SarvamSTTProvider(ProviderConfig(api_key="secret"))
+
+        self.assertEqual(provider.transcribe_stream([], rate=24000), "")
+        post.assert_not_called()
+
+        self.assertEqual(provider.transcribe_stream([b"\x01\x00"], rate=24000), "ls")
+        wav = post.call_args.kwargs["files"]["file"][1]
+        import wave
+
+        with wave.open(BytesIO(wav), "rb") as stream:
+            self.assertEqual(stream.getframerate(), 24000)
+        self.assertFalse(post.call_args.kwargs["allow_redirects"])
+
+    @patch("requests.post")
+    def test_sarvam_rejects_redirects_and_truncates_error_response(self, post):
+        post.return_value = MagicMock(status_code=302)
+        stt = SarvamSTTProvider(ProviderConfig(api_key="secret"))
+        self.assertEqual(stt.transcribe_stream([b"\x01\x00"]), "")
+
+        err_resp = MagicMock(text="X" * 500)
+        err = requests.HTTPError("boom", response=err_resp)
+        post.return_value = MagicMock(status_code=400)
+        post.return_value.raise_for_status.side_effect = err
+        tts = SarvamTTSProvider(ProviderConfig(api_key="secret"))
+        with patch("vsh.providers.sarvam.logger.error") as log_err, self.assertRaises(requests.HTTPError):
+            tts.synthesize("hello")
+        logged = " ".join(str(call.args[0]) for call in log_err.call_args_list)
+        self.assertIn("X" * 200, logged)
+        self.assertNotIn("X" * 201, logged)
+
+    @patch("requests.post")
     def test_http_tts_decodes_wav_samples(self, post):
         pcm = np.array([-32768, 0, 32767], dtype=np.int16)
         response = MagicMock(content=encode_pcm_wav(pcm.tobytes(), 24000))
@@ -269,19 +335,65 @@ class TestProviders(unittest.TestCase):
         np.testing.assert_array_equal(result, pcm.astype(np.float32) / 32768.0)
         self.assertEqual(provider.sample_rate, 24000)
         self.assertEqual(post.call_args.kwargs["timeout"], 15)
+        self.assertFalse(post.call_args.kwargs["allow_redirects"])
+        self.assertEqual(post.call_args.kwargs["json"]["voice"], "alloy")
+        self.assertEqual(post.call_args.kwargs["json"]["model"], "tts-1")
+
+    @patch("requests.post")
+    def test_http_tts_elevenlabs_and_error_raising(self, post):
+        with self.assertRaises(ValueError):
+            HttpTTSProvider(ProviderConfig(endpoint="ftp://speech.example"))
+
+        pcm = np.array([-100, 100], dtype=np.int16)
+        post.return_value = MagicMock(status_code=200, content=encode_pcm_wav(pcm.tobytes(), 22050))
+        el = HttpTTSProvider(
+            ProviderConfig(
+                endpoint="https://api.elevenlabs.io/v1/text-to-speech/v1", api_key="el-key", format="elevenlabs"
+            )
+        )
+        el.synthesize("hi")
+        self.assertEqual(post.call_args.kwargs["headers"]["xi-api-key"], "el-key")
+        self.assertNotIn("Authorization", post.call_args.kwargs["headers"])
+        self.assertEqual(post.call_args.kwargs["json"], {"text": "hi"})
+
+        post.return_value = MagicMock(status_code=302)
+        with self.assertRaises(requests.HTTPError):
+            el.synthesize("hi")
+
+        post.side_effect = requests.ConnectionError("https://speech.example?key=secret failed")
+        with patch("vsh.providers.http_audio.logger.error") as log_err, self.assertRaises(requests.ConnectionError):
+            el.synthesize("hi")
+        self.assertNotIn("secret", str(log_err.call_args))
 
     def test_polly_uses_native_pcm_rate(self):
         pcm = np.array([-1000, 0, 1000], dtype=np.int16)
+        stream = MagicMock()
+        stream.read.return_value = pcm.tobytes()
         provider = AwsPollyTTSProvider.__new__(AwsPollyTTSProvider)
         provider.voice = "Matthew"
         provider.sample_rate = 16000
         provider.client = MagicMock()
-        provider.client.synthesize_speech.return_value = {"AudioStream": BytesIO(pcm.tobytes())}
+        provider.client.synthesize_speech.return_value = {"AudioStream": stream}
 
         result = provider.synthesize("hello")
 
         np.testing.assert_array_equal(result, pcm.astype(np.float32) / 32768.0)
         self.assertEqual(provider.sample_rate, 16000)
+        stream.close.assert_called_once_with()
+
+    def test_polly_raises_on_missing_stream_or_client_error(self):
+        provider = AwsPollyTTSProvider.__new__(AwsPollyTTSProvider)
+        provider.voice = "Matthew"
+        provider.sample_rate = 16000
+        provider.client = MagicMock()
+        provider.client.synthesize_speech.return_value = {}
+
+        with self.assertRaisesRegex(ValueError, "No AudioStream"):
+            provider.synthesize("hello")
+
+        provider.client.synthesize_speech.side_effect = RuntimeError("polly down")
+        with self.assertRaisesRegex(RuntimeError, "polly down"):
+            provider.synthesize("hello")
 
     @patch("requests.post")
     def test_sarvam_uses_native_wav_rate(self, post):
@@ -437,6 +549,81 @@ class TestProviders(unittest.TestCase):
                 provider._ensure_model(model_path, "https://example.test/model.zip")
 
             self.assertEqual((model_path / "ready").read_text(), "ok")
+
+    def test_vosk_rejects_path_traversal_symlinks_and_bad_download_urls(self):
+        import importlib
+
+        import vsh.providers.vosk as vosk_mod
+        from vsh.providers.vosk import VoskSTTProvider
+
+        before_filters = list(warnings.filters)
+        importlib.reload(vosk_mod)
+        self.assertEqual(warnings.filters, before_filters)
+
+        for bad_name in ("../escape", "a/b", "a\\b", ".", ".."):
+            with self.assertRaisesRegex(ValueError, "Invalid Vosk model name"):
+                VoskSTTProvider(model_name=bad_name)
+
+        provider = VoskSTTProvider.__new__(VoskSTTProvider)
+        provider.model_name = "model"
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            link_path = Path(temp_dir) / "model"
+            link_path.symlink_to(Path(temp_dir) / "missing-target")
+            with self.assertRaisesRegex(ValueError, "symlinked"):
+                provider._ensure_model(link_path, "https://example.test/model.zip")
+
+            with self.assertRaisesRegex(ValueError, "URL scheme"):
+                provider._ensure_model(Path(temp_dir) / "ok-model", "file:///tmp/model.zip")
+
+            oversized = MagicMock(headers={"Content-Length": str(3 * 1024 * 1024 * 1024)})
+            oversized.__enter__.return_value = oversized
+            with patch("urllib.request.urlopen", return_value=oversized):
+                with self.assertRaisesRegex(ValueError, "exceeds limit"):
+                    provider._ensure_model(Path(temp_dir) / "big-model", "https://example.test/big.zip")
+
+            streamed_too_big = MagicMock(headers={})
+            streamed_too_big.read.side_effect = [b"x" * 16, b""]
+            streamed_too_big.__enter__.return_value = streamed_too_big
+            with (
+                patch("vsh.providers.vosk._MAX_MODEL_BYTES", 8),
+                patch("urllib.request.urlopen", return_value=streamed_too_big),
+            ):
+                with self.assertRaisesRegex(ValueError, "exceeds limit"):
+                    provider._ensure_model(Path(temp_dir) / "stream-big", "https://example.test/big.zip")
+
+    def test_gcp_stt_chunks_audio_sets_timeout_and_skips_empty_stream(self):
+        from vsh.providers.gcp_stt import GcpSTTProvider
+
+        fake_speech = MagicMock()
+        fake_speech.StreamingRecognizeRequest.side_effect = lambda **kw: kw
+        mock_client = MagicMock()
+        fake_speech.SpeechClient.return_value = mock_client
+
+        with patch.dict(
+            sys.modules, {"google.cloud": MagicMock(speech=fake_speech), "google.cloud.speech": fake_speech}
+        ):
+            provider = GcpSTTProvider()
+
+        self.assertEqual(provider.transcribe_stream(iter([b"", b""])), "")
+        mock_client.streaming_recognize.assert_not_called()
+
+        captured_chunks = []
+
+        def fake_streaming_recognize(*, config, requests, timeout):
+            self.assertEqual(timeout, 15.0)
+            captured_chunks.extend(req["audio_content"] for req in requests)
+            alt = MagicMock(transcript="hello world")
+            res = MagicMock(is_final=True, alternatives=[alt])
+            return [MagicMock(results=[res])]
+
+        mock_client.streaming_recognize.side_effect = fake_streaming_recognize
+        big_audio = b"a" * 40000
+        transcript = provider.transcribe_stream(iter([b"", big_audio]), rate=16000)
+
+        self.assertEqual(transcript, "hello world")
+        self.assertEqual(b"".join(captured_chunks), big_audio)
+        self.assertTrue(all(len(c) <= 16384 for c in captured_chunks))
 
 
 if __name__ == "__main__":

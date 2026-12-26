@@ -1,6 +1,8 @@
 import fcntl
 import os
 import threading
+from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -10,10 +12,13 @@ from vsh.core.logger import logger
 class SupertonicTTSProvider:
     """Supertonic text-to-speech provider."""
 
-    def __init__(self, voice="F1"):
+    def __init__(self, voice: str = "F1"):
+        voice = (voice or "F1").strip() or "F1"
+        if "/" in voice or "\\" in voice or voice in (".", "..") or Path(voice).name != voice:
+            raise ValueError(f"Invalid Supertonic voice: {voice!r}")
         self.voice = voice
         self.sample_rate = 44100
-        self.engine = None
+        self.engine: Any = None
         self.voice_style = None
         self._lock = threading.Lock()
 

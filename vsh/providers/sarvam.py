@@ -1,9 +1,15 @@
 import base64
+from collections.abc import Iterator
 
 import numpy as np
 import requests
 from loguru import logger
 
+from vsh.providers._url import (
+    log_http_error,
+    raise_for_redirect_or_status,
+    validate_http_url,
+)
 from vsh.providers.audio_format import decode_pcm16_wav_with_rate, encode_pcm_wav
 
 
@@ -16,18 +22,24 @@ class SarvamSTTProvider:
         if not self.api_key:
             raise ValueError("Sarvam API key is required")
 
-        self.endpoint = "https://api.sarvam.ai/speech-to-text-translate"
+        self.endpoint = validate_http_url("https://api.sarvam.ai/speech-to-text-translate")
 
-    def transcribe_stream(self, audio_stream, on_phrase=None) -> str:
-        wav_data = encode_pcm_wav(b"".join(audio_stream), 16000)
+    def transcribe_stream(self, audio_stream: Iterator[bytes], on_phrase=None, rate: int = 16000) -> str:
+        pcm_bytes = b"".join(audio_stream)
+        if not pcm_bytes:
+            return ""
+        wav_data = encode_pcm_wav(pcm_bytes, rate)
 
         headers = {"api-subscription-key": self.api_key}
         files = {"file": ("audio.wav", wav_data, "audio/wav")}
         data = {"prompt": "Terminal command voice input."}
 
         try:
-            response = requests.post(self.endpoint, headers=headers, files=files, data=data, timeout=15)
-            response.raise_for_status()
+            endpoint = validate_http_url(self.endpoint)
+            response = requests.post(
+                endpoint, headers=headers, files=files, data=data, timeout=15, allow_redirects=False
+            )
+            raise_for_redirect_or_status(response)
             resp_json = response.json()
 
             if not isinstance(resp_json, dict) or ("transcript" not in resp_json and "text" not in resp_json):
@@ -48,9 +60,7 @@ class SarvamSTTProvider:
             return text
 
         except Exception as e:
-            logger.error(f"Sarvam STT failed: {e}")
-            if hasattr(e, "response") and e.response is not None:
-                logger.error(f"Response: {e.response.text}")
+            log_http_error("Sarvam STT failed", e)
             return ""
 
 
@@ -63,7 +73,7 @@ class SarvamTTSProvider:
         self.api_key = self.config.api_key
         if not self.api_key:
             raise ValueError("Sarvam API key is required")
-        self.endpoint = "https://api.sarvam.ai/text-to-speech"
+        self.endpoint = validate_http_url("https://api.sarvam.ai/text-to-speech")
 
     def synthesize(self, text: str) -> np.ndarray:
         headers = {"api-subscription-key": self.api_key, "Content-Type": "application/json"}
@@ -78,8 +88,9 @@ class SarvamTTSProvider:
         }
 
         try:
-            response = requests.post(self.endpoint, headers=headers, json=payload, timeout=15)
-            response.raise_for_status()
+            endpoint = validate_http_url(self.endpoint)
+            response = requests.post(endpoint, headers=headers, json=payload, timeout=15, allow_redirects=False)
+            raise_for_redirect_or_status(response)
             resp_json = response.json()
 
             audios = resp_json.get("audios", [])
@@ -91,7 +102,5 @@ class SarvamTTSProvider:
             return samples
 
         except Exception as e:
-            logger.error(f"Sarvam TTS failed: {e}")
-            if hasattr(e, "response") and e.response is not None:
-                logger.error(f"Response: {e.response.text}")
+            log_http_error("Sarvam TTS failed", e)
             raise
