@@ -196,6 +196,7 @@ class PtyShell:
         self._prompt_ready = False
         self._prompt_input_revision = 0
         self._prompt_control_tail = b""
+        self._pending_resize: tuple[int, int, int, int] | None = None
         self.indicator = VoiceIndicator(config.shell.overlay_mode, config.stt.vad_threshold, self._terminal_lock)
         self._current_cursor_state: VoiceState | None = None
         self._system_mic_muted: bool | None = None
@@ -349,17 +350,31 @@ class PtyShell:
         self._interrupted = True
 
     def _handle_sigwinch(self, signum, frame):
-        """Pass terminal size changes to the shell."""
+        """Forward terminal size changes to the PTY without locking or stdout I/O."""
         if self.master_fd is None:
             return
 
         try:
-            buf = fcntl.ioctl(sys.stdout.fileno(), termios.TIOCGWINSZ, b"0000")
-            rows, cols = struct.unpack("hh", buf)
-            self.indicator.resize(cols)
-            fcntl.ioctl(self.master_fd, termios.TIOCSWINSZ, struct.pack("HHHH", max(1, rows), cols, 0, 0))
+            buf = fcntl.ioctl(sys.stdout.fileno(), termios.TIOCGWINSZ, b"\x00" * 8)
+            rows, cols, xpixel, ypixel = struct.unpack("HHHH", buf)
+            fcntl.ioctl(
+                self.master_fd,
+                termios.TIOCSWINSZ,
+                struct.pack("HHHH", max(1, rows), cols, xpixel, ypixel),
+            )
+            self._pending_resize = (cols, xpixel, ypixel, rows)
         except Exception:
             pass
+
+    def _apply_pending_resize(self):
+        pending = self._pending_resize
+        if pending is None:
+            return
+        self._pending_resize = None
+        cols, xpixel, ypixel, rows = pending
+        with self._terminal_lock:
+            if not self._exiting:
+                self.indicator.resize(cols, xpixel=xpixel, ypixel=ypixel, rows=rows)
 
     def _volume_callback(self, energy: int, threshold: int):
         with self._terminal_lock:
@@ -425,9 +440,9 @@ class PtyShell:
         self.voice_thread.suppress_input(0.6)
         with self._terminal_lock:
             if not self._exiting and self._effective_cursor_state() is not None:
-                self.indicator.user_started_typing()
+                self.indicator.user_started_typing(active=True)
 
-    def _track_pty_controls(self, data: bytes):
+    def _track_pty_controls(self, data: bytes) -> bool:
         stream = self._prompt_control_tail + data
         events = [(match.start(), match.end(), match.group(1)) for match in _OSC133.finditer(stream)]
         events.extend((match.start(), match.end(), b"V") for match in re.finditer(re.escape(_VSH_FISH_PROMPT), stream))
@@ -458,7 +473,7 @@ class PtyShell:
                 0,
             )
             self._prompt_control_tail = remaining[-overlap:] if overlap else b""
-        self.indicator.track_output(data)
+        return self.indicator.track_output(data)
 
     def _shell_exec_args(self) -> list[str]:
         if self.wrap or self.shell_name != "fish":
@@ -732,6 +747,7 @@ class PtyShell:
                 signal.signal(signal.SIGHUP, self._handle_sigint)
                 signal.signal(signal.SIGWINCH, self._handle_sigwinch)
                 self._handle_sigwinch(None, None)
+                self._apply_pending_resize()
 
                 self._start_http_server()
                 self._setup_terminal()
@@ -813,29 +829,26 @@ class PtyShell:
         """Relay keyboard input and shell output."""
         stdin_fd = sys.stdin.fileno()
         stdin_open = True
+        tick_interval = 0.05
+        next_tick = time.monotonic() + tick_interval
         while True:
             if self._interrupted:
                 logger.info("Interrupted by signal")
                 break
+            self._apply_pending_resize()
 
             r_fds = [stdin_fd, self.master_fd] if stdin_open else [self.master_fd]
+            timeout = max(0.0, min(tick_interval, next_tick - time.monotonic()))
 
             try:
-                ready_r, _, _ = select.select(r_fds, [], [], 0.1)
+                ready_r, _, _ = select.select(r_fds, [], [], timeout)
             except InterruptedError:
                 continue
-
-            if not ready_r:
-                try:
-                    with self._terminal_lock:
-                        if not self._exiting:
-                            self.indicator.tick(self._effective_cursor_state())
-                except (BrokenPipeError, OSError):
-                    break
 
             if self._interrupted:
                 logger.info("Interrupted by signal")
                 break
+            self._apply_pending_resize()
 
             pending = self.indicator.take_pending_input()
             if pending:
@@ -890,8 +903,22 @@ class PtyShell:
                     if self._exiting:
                         break
                     try:
-                        self._track_pty_controls(data)
+                        needs_redraw = self._track_pty_controls(data)
                         sys.stdout.buffer.write(data)
                         sys.stdout.buffer.flush()
+                        if needs_redraw:
+                            state = self._effective_cursor_state()
+                            if state is not None:
+                                self.indicator.render(state)
                     except (BrokenPipeError, OSError):
                         break
+
+            now = time.monotonic()
+            if not ready_r or now >= next_tick:
+                try:
+                    with self._terminal_lock:
+                        if not self._exiting:
+                            self.indicator.tick(self._effective_cursor_state())
+                except (BrokenPipeError, OSError):
+                    break
+                next_tick = now + tick_interval

@@ -117,13 +117,38 @@ class OverlayTests(unittest.TestCase):
 
         def fake_ioctl(fd, request, arg):
             if request == termios.TIOCSWINSZ:
-                captured["rows"], captured["cols"], *_ = struct.unpack("HHHH", arg)
-            return struct.pack("hh", 24, 80) if request == termios.TIOCGWINSZ else b""
+                captured["rows"], captured["cols"], captured["xpixel"], captured["ypixel"] = struct.unpack("HHHH", arg)
+            return struct.pack("HHHH", 24, 80, 1280, 960) if request == termios.TIOCGWINSZ else b""
 
         shell = self._make_shell("kitty")
         with patch("fcntl.ioctl", side_effect=fake_ioctl):
             shell._handle_sigwinch(None, None)
-        self.assertEqual(captured, {"rows": 24, "cols": 80})
+        shell._apply_pending_resize()
+        self.assertEqual(captured, {"rows": 24, "cols": 80, "xpixel": 1280, "ypixel": 960})
+        self.assertEqual(shell.indicator._pixel_size(), (32, 40))
+
+    def test_handle_sigwinch_defers_indicator_resize_off_signal_handler(self):
+        def fake_ioctl(fd, request, arg):
+            return struct.pack("HHHH", 24, 100, 2000, 960) if request == termios.TIOCGWINSZ else b""
+
+        shell = self._make_shell("kitty")
+        shell.indicator.mode = "graphics"
+        buf = MagicMock()
+        with patch("sys.stdout") as stdout:
+            stdout.buffer = buf
+            shell.indicator.render(VoiceState.IDLE)
+            buf.reset_mock()
+            with (
+                patch.object(shell.indicator, "resize", wraps=shell.indicator.resize) as resize,
+                patch("fcntl.ioctl", side_effect=fake_ioctl),
+            ):
+                shell._handle_sigwinch(None, None)
+                resize.assert_not_called()
+                buf.write.assert_not_called()
+            shell._apply_pending_resize()
+        self.assertEqual(shell.indicator.cols, 100)
+        written = b"".join(call.args[0] for call in buf.write.call_args_list)
+        self.assertIn(b"\033[1;99H", written)
 
     def test_graphics_badge_is_compact_and_text_safe(self):
         shell = self._make_shell("kitty")
@@ -133,15 +158,23 @@ class OverlayTests(unittest.TestCase):
             stdout.buffer = buf
             shell.indicator.render(shell._effective_cursor_state())
         written = buf.write.call_args[0][0]
-        self.assertIn(b"a=t", written)
+        self.assertIn(b"a=t,f=32,o=z,s=48,v=48", written)
+        self.assertIn(b"a=f,f=32,o=z,s=48,v=48", written)
+        self.assertIn(b"r=1,z=45", written)
         self.assertIn(b"a=p", written)
+        self.assertIn(b"s=3,v=1", written)
+        self.assertIn(b"\033[?2026h", written)
+        self.assertIn(b"\033[?2026l", written)
+        self.assertIn(b"\0337\033[1;79H", written)
+        self.assertIn(b"\0338", written)
         self.assertLess(written.index(b"a=t"), written.index(b"a=p"))
+        self.assertLess(written.index(b"a=p"), written.index(b"s=3,v=1"))
         self.assertIn(b"c=2,r=1,C=1,z=1", written)
         self.assertNotIn(b"\033[K", written)
         self.assertNotIn(b"Listening", written)
         self.assertNotIn(b"\033[1;35m", written)
-        self.assertIn(b"\033[?25l", written)
-        self.assertIn(b"\033[1;79H", written)
+        self.assertNotIn(b"\033[?25l", written)
+        self.assertNotIn(b"\033[?25h", written)
 
     def test_inactive_vsh_removes_the_graphics_badge(self):
         shell = self._make_shell("kitty")
@@ -159,10 +192,11 @@ class OverlayTests(unittest.TestCase):
         self.assertIn(b"a=d,d=I", written)
         self.assertNotIn(b"a=t", written)
         self.assertNotIn(b"a=p", written)
-        self.assertIn(b"\033[?25h", written)
+        self.assertNotIn(b"\033[?25h", written)
+        self.assertNotIn(b"\033[?25l", written)
         self.assertFalse(shell.indicator._graphics_visible)
 
-    def test_graphics_redraw_deletes_the_previous_frame_first(self):
+    def test_graphics_redraw_places_replacement_before_deleting_previous_id(self):
         shell = self._make_shell("kitty")
         shell.indicator.mode = "graphics"
         buf = MagicMock()
@@ -170,28 +204,44 @@ class OverlayTests(unittest.TestCase):
         with patch("sys.stdout") as stdout:
             stdout.buffer = buf
             shell._set_system_mic_muted(True)
-            shell.indicator.render(shell._effective_cursor_state())
+            first_id = shell.indicator._active_image_id
             buf.reset_mock()
             shell._set_system_mic_muted(False)
-            shell.indicator.render(shell._effective_cursor_state())
+            second_id = shell.indicator._active_image_id
 
         written = b"".join(call.args[0] for call in buf.write.call_args_list)
-        self.assertIn(b"a=d,d=I", written)
-        self.assertLess(written.index(b"a=d,d=I"), written.index(b"a=t"))
+        self.assertNotEqual(first_id, second_id)
+        self.assertIn(b"\033[?2026h", written)
+        self.assertIn(b"\033[?2026l", written)
+        self.assertIn(f"a=p,i={second_id}".encode(), written)
+        self.assertIn(f"a=d,d=I,i={first_id},p=1".encode(), written)
+        self.assertLess(written.index(b"a=t"), written.index(b"a=p"))
+        self.assertLess(written.index(b"a=p"), written.index(b"a=d,d=I"))
+        self.assertNotIn(b"\033[?25l", written)
 
-    def test_typing_restores_native_cursor_and_delays_image(self):
+    def test_typing_delays_graphics_badge_without_hiding_cursor(self):
         shell = self._make_shell("kitty")
         shell.indicator.mode = "graphics"
-        shell.indicator._graphics_visible = True
         buf = MagicMock()
         with patch("sys.stdout") as stdout, patch("time.monotonic", return_value=10.0):
             stdout.buffer = buf
+            shell.indicator.render(shell._effective_cursor_state())
+            buf.reset_mock()
             shell._user_started_typing()
         written = b"".join(call.args[0] for call in buf.write.call_args_list)
         self.assertIn(b"a=d,d=I", written)
-        self.assertIn(b"\033[?25h", written)
+        self.assertNotIn(b"\033[?25h", written)
+        self.assertNotIn(b"\033[?25l", written)
         self.assertGreater(shell.indicator._typing_until, 10.0)
         self.assertEqual(shell._current_cursor_state, VoiceState.IDLE)
+
+        buf.reset_mock()
+        with patch("sys.stdout") as stdout, patch("time.monotonic", return_value=10.7):
+            stdout.buffer = buf
+            shell.indicator.tick(shell._effective_cursor_state())
+        restored = b"".join(call.args[0] for call in buf.write.call_args_list)
+        self.assertIn(b"a=p", restored)
+        self.assertEqual(shell.indicator._typing_until, 0.0)
 
     def test_typing_temporarily_suppresses_microphone_input(self):
         shell = self._make_shell("none")
@@ -881,6 +931,91 @@ class OverlayTests(unittest.TestCase):
         shell.thinker.ask.assert_not_called()
         set_state.assert_not_called()
         publish.assert_not_called()
+
+    def test_io_loop_rerenders_indicator_after_alt_screen_exit(self):
+        shell = self._make_shell("kitty")
+        shell.indicator.mode = "graphics"
+        shell.indicator._alternate_screen = True
+        buf = MagicMock()
+
+        with (
+            patch("sys.stdin.fileno", return_value=0),
+            patch("select.select", side_effect=[([7], [], []), ([7], [], [])]),
+            patch("os.read", side_effect=[b"\x1b[?25;1049l", b""]),
+            patch("sys.stdout") as stdout,
+        ):
+            stdout.buffer = buf
+            shell._io_loop()
+
+        written = b"".join(call.args[0] for call in buf.write.call_args_list)
+        self.assertIn(b"\x1b[?25;1049l", written)
+        self.assertIn(b"a=t", written)
+        self.assertLess(written.index(b"\x1b[?25;1049l"), written.index(b"a=t"))
+
+    def test_io_loop_ticks_during_continuous_pty_output(self):
+        shell = self._make_shell("kitty")
+        shell.indicator.mode = "graphics"
+        shell._current_cursor_state = VoiceState.LISTENING
+        buf = MagicMock()
+        clock = [0.0]
+        events = [([7], [], []), ([7], [], []), ([7], [], [])]
+
+        def fake_select(*_args):
+            clock[0] += 0.06
+            return events.pop(0)
+
+        with (
+            patch("sys.stdin.fileno", return_value=0),
+            patch("select.select", side_effect=fake_select),
+            patch("os.read", side_effect=[b"chunk1", b"chunk2", b""]),
+            patch("time.monotonic", side_effect=lambda: clock[0]),
+            patch.object(shell.indicator, "tick") as tick,
+            patch("sys.stdout") as stdout,
+        ):
+            stdout.buffer = buf
+            shell._io_loop()
+
+        self.assertGreaterEqual(tick.call_count, 2)
+        self.assertEqual(tick.call_args_list[0].args[0], VoiceState.LISTENING)
+
+    def test_io_loop_rerenders_on_screen_clear_and_repins_after_scroll_settle(self):
+        shell = self._make_shell("kitty")
+        shell.indicator.mode = "graphics"
+        buf = MagicMock()
+        clock = [0.0]
+        step = [0]
+
+        def fake_select(*_args):
+            idx = step[0]
+            step[0] += 1
+            if idx == 0:
+                return ([7], [], [])
+            if idx == 1:
+                clock[0] = 0.01
+                return ([7], [], [])
+            if idx == 2:
+                clock[0] = 0.07
+                return ([], [], [])
+            clock[0] = 0.13
+            return ([7], [], [])
+
+        with (
+            patch("sys.stdin.fileno", return_value=0),
+            patch("select.select", side_effect=fake_select),
+            patch("os.read", side_effect=[b"\x1b[2J", b"scrolled line\n", b""]),
+            patch("time.monotonic", side_effect=lambda: clock[0]),
+            patch("sys.stdout") as stdout,
+        ):
+            stdout.buffer = buf
+            shell._io_loop()
+
+        writes = [call.args[0] for call in buf.write.call_args_list]
+        self.assertIn(b"\x1b[2J", writes)
+        clear_idx = writes.index(b"\x1b[2J")
+        self.assertIn(b"a=t", writes[clear_idx + 1])
+        repin_writes = [w for w in writes[clear_idx + 2 :] if b"a=p" in w]
+        self.assertEqual(len(repin_writes), 1)
+        self.assertNotIn(b"a=t", repin_writes[0])
 
     def test_start_http_server_runs_before_setup_terminal(self):
         shell = self._make_shell("none")
